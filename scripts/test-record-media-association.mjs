@@ -23,9 +23,11 @@ class Element {
   querySelector(){return null;}
 }
 const asset=readFileSync(process.argv[2]||new URL('../crates/zephium-agentic/assets/semantic-record-media-v1.js',import.meta.url),'utf8');
-assert.equal(asset.split('Object.freeze({evidence,invoke})').length,2);
+assert.equal(asset.split('Object.freeze({evidence,invoke,navigationStatus})').length,2);
 // Expose only the private revalidation predicate in this synthetic process.
-const program=asset.replace('Object.freeze({evidence,invoke})','Object.freeze({evidence,invoke,target})');
+const program=asset.replace('Object.freeze({evidence,invoke,navigationStatus})','Object.freeze({evidence,invoke,navigationStatus,target})');
+// These synthetic documents have no navigation timing entries.
+const navigation={Performance:class {},PerformanceEntry:class {},Document:class {}};
 const page='https://catalog.example.test/product?id=7&variant=blue';
 function fixture({other=false, metadata=true, duplicate=false, changedUrl=false, responsive=false, pageImage=false, brand=null, declaredBrand=brand, largeDoc=false, negotiated=false}={}) {
   const document={nodeType:9,baseURI:page,URL:page};
@@ -59,7 +61,7 @@ function fixture({other=false, metadata=true, duplicate=false, changedUrl=false,
     const content=main.append(new Element('div'));
     for(let i=0;i<300;i++){const group=content.append(new Element('div'));for(let j=0;j<60;j++)group.append(new Element('span'));}
   }
-  const context={Element,document,WeakRef,WeakMap,Map,Set,URL,JSON,AbortController,innerWidth:1000,innerHeight:800,
+  const context={...navigation,Element,document,WeakRef,WeakMap,Map,Set,URL,JSON,AbortController,innerWidth:1000,innerHeight:800,
     location:{origin:new URL(page).origin},setTimeout,clearTimeout,addEventListener(){},fetch(){throw Error('no network in structural fixture');},btoa(){throw Error('no pixels in structural fixture');},
     getComputedStyle(node,pseudo){return {display:'block',visibility:'visible',backgroundImage:pseudo?'none':node.attrs.background||'none',content:''};}};
   if (negotiated) {
@@ -77,6 +79,7 @@ function fixture({other=false, metadata=true, duplicate=false, changedUrl=false,
   }
   runInNewContext(program,context);
   const api=context.__zephiumRecordMediaV1;
+  assert.equal(api.navigationStatus(),"");
   const helpers={apply:Reflect.apply,read:(get,node)=>get.call(node),nodeContains:Element.prototype.contains,
     elementRect:node=>node.getBoundingClientRect(),tagName:node=>node.localName,nodeType:node=>node.nodeType,
     nodeParentGetter:function(){return this.parentNode;},imageCompleteGetter:function(){return this.complete;},
@@ -188,7 +191,7 @@ function cardFixture({mixed=false,wrapped=true,duplicateId=false,extraVisual=fal
     cards.push({root,overlay,image,name,gallery,href,key});
   }
   if(duplicateId)main.append(new Element('div',{id:'title-0'}));
-  const context={Element,document,WeakRef,WeakMap,Map,Set,URL,JSON,AbortController,innerWidth:1000,innerHeight:800,
+  const context={...navigation,Element,document,WeakRef,WeakMap,Map,Set,URL,JSON,AbortController,innerWidth:1000,innerHeight:800,
     location:{origin:new URL(page).origin},setTimeout,clearTimeout,addEventListener(){},fetch(){throw Error('no network');},btoa(){throw Error('no pixels');},
     getComputedStyle(node,pseudo){return {display:'block',visibility:'visible',backgroundImage:pseudo?'none':node.attrs.background||'none',content:''};}};
   runInNewContext(program,context);
