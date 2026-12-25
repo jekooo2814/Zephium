@@ -17,6 +17,8 @@ with temporary_profile("zephium-frames-") as folder, (folder / "err").open("wb")
             for raw in iter(app.stdout.readline, b""):
                 t = raw.decode("utf-8", "replace").strip()
                 if t.startswith("MEASURE"):
+                    if t in ("MEASURE failed", "MEASURE unknown"):
+                        raise RuntimeError(f"{t} while waiting for {words}")
                     if any(t.startswith("MEASURE " + w) for w in words): return t
                     if not t.startswith(("MEASURE interactive", "MEASURE draws")): print("  ", t)
             raise SystemExit(f"app ended while waiting for {words}; exit {app.poll()}; " + Path(err.name).read_text(encoding="utf-8", errors="replace")[-1500:])

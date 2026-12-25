@@ -10,20 +10,22 @@ from unittest.mock import patch
 
 
 class FrameMeasurement(unittest.TestCase):
-    def exercise(self, status, pages="2"):
+    def exercise(self, status, pages="2", marker=""):
         program = """
 import sys
 print("MEASURE ready", flush=True)
 for line in sys.stdin:
     if line.strip() == "quit":
         sys.exit(int(sys.argv[1]))
+    if line.strip() == "pan" and sys.argv[3]:
+        print("MEASURE", sys.argv[3], flush=True)
     print("MEASURE pair " + sys.argv[2] if line.strip() == "pair" else "MEASURE " + line.strip(), flush=True)
 """
         start = subprocess.Popen
 
         def launch(command, **kwargs):
             if command[0] == "fixture-shell":
-                command = [sys.executable, "-c", program, str(status), pages]
+                command = [sys.executable, "-c", program, str(status), pages, marker]
             return start(command, **kwargs)
 
         script = Path(__file__).with_name("measure-frames.py")
@@ -42,3 +44,8 @@ for line in sys.stdin:
         for count in ("0", "1", "20"):
             with self.subTest(count=count), self.assertRaisesRegex(RuntimeError, "two live pages"):
                 self.exercise(0, count)
+
+    def test_failure_markers_are_not_hidden_by_later_samples(self):
+        for marker in ("failed", "unknown"):
+            with self.subTest(marker=marker), self.assertRaisesRegex(RuntimeError, marker):
+                self.exercise(0, marker=marker)
