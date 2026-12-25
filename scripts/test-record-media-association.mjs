@@ -246,3 +246,30 @@ const negotiatedResult=JSON.parse(await negotiated.api.invoke('M1:{"i":1,"g":1,"
 assert.equal(negotiatedResult.s,'fetch','supported-format negotiation must retrieve the asset before crop fallback');
 assert.equal(attemptedCrop,false,'a usable fetched image must not depend on screenshot authority');
 console.log('image content negotiation preserves native fetch without pixel capture');
+
+// Navigation timing belongs to the original document, even after a history update.
+{
+  const entry = {url: page, status: 200};
+  const context = {
+    Element, document: {url: page}, performance: {entries: [entry]},
+    Performance: class { getEntriesByType(type) { return type === 'navigation' ? this.entries : []; } },
+    PerformanceEntry: class { get name() { return this.url; } },
+    PerformanceResourceTiming: class { get responseStatus() { return this.status; } },
+    Document: class { get URL() { return this.url; } },
+    getComputedStyle() {}, addEventListener() {}, fetch() {}, btoa() {},
+  };
+  runInNewContext(asset, context);
+  const {navigationStatus} = context.__zephiumRecordMediaV1;
+  assert.equal(navigationStatus(), ',"hs":200');
+  context.document.url = page + '#details';
+  assert.equal(navigationStatus(), '');
+  context.document.url = page;
+  for (const status of [0, 99, 200.5, 600]) {
+    entry.status = status;
+    assert.equal(navigationStatus(), '');
+  }
+  entry.status = 404;
+  assert.equal(navigationStatus(), ',"hs":404');
+  context.performance.entries = [];
+  assert.equal(navigationStatus(), '');
+}
