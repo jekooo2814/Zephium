@@ -205,9 +205,14 @@ function answerSnapshot(find, listed, sized) {
   const unit = find("#NotFQb,#search [data-attrid=unit_converter]") || (quantity && within(quantity, ".vk_c"));
   if (visible(unit)) {
     const nodes = apply(many, unit, [".vk_c_dct,.rpnBye,[data-attrid=quantity],[role=row]:has([itemprop=unitText])"]);
-    const from = apply(item, nodes, [0]);
-    const to = apply(item, nodes, [1]);
-    if (visible(from) && visible(to) && !apply(item, nodes, [2])) {
+    const quantities = noPrototype([], null);
+    for (let i = 0; i < 8 && quantities.length < 3; i++) {
+      const node = apply(item, nodes, [i]);
+      if (!node) break;
+      if (visible(node)) quantities[quantities.length] = node;
+    }
+    if (quantities.length === 2 && !apply(item, nodes, [8])) {
+      const from = quantities[0], to = quantities[1];
       const amount = (node) => read(node, ".dDoNo,[data-attrid=amount],[itemprop=value]", 64);
       const label = (node) => read(node, "option:checked,[data-attrid=unit],[itemprop=unitText]", 96);
       add({
