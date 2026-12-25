@@ -419,10 +419,13 @@ function results(engine, tileLimit) {
   // The picture a row shows of its page, never the mark of the site.
   function photo(card) {
     const all = apply(many, card, ["img"]);
+    const small = /^\s*[1-4]?\d\s*$/;
     for (let i = 0; i < 12; i++) {
       const img = apply(item, all, [i]);
       if (!img) break;
       if (within(img, ".XNo5Ab,.eqA2re,.notranslate," + unseen) ||
+          apply(test, small, [attribute(img, "width")]) ||
+          apply(test, small, [attribute(img, "height")]) ||
           apply(test, /(?:^|[\s;])(?:width|height):\s*[1-4]?\dpx/, [attribute(img, "style")])) continue;
       // What is drawn lags behind what the page just gave it.
       const told = [attribute(img, "src"), apply(currentSrc, img, []), attribute(img, "data-src"),
