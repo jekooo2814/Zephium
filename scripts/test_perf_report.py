@@ -59,6 +59,24 @@ print("shutdown reason", file=sys.stderr)
 
 
 class SceneMemory(unittest.TestCase):
+    def test_each_photo_requires_its_own_nonempty_readback(self):
+        module = runpy.run_path(str(Path(__file__).with_name("perf-report.py")))
+        for sizes in ([], [0], [1024, 1024], [1024]):
+            journey = module["Journey"]()
+            with self.subTest(sizes=sizes), patch.dict(journey.__call__.__globals__, usage=lambda app: (100, 0)):
+                journey(None, "MEASURE scene look")
+                journey(None, "MEASURE photo light")
+                journey(None, "MEASURE readback 2048")
+                journey(None, "MEASURE resumed")
+                journey(None, "MEASURE photo dark")
+                for size in sizes:
+                    journey(None, f"MEASURE readback {size}")
+                journey(None, "MEASURE resumed")
+                journey(None, "MEASURE end look 0 0 0 0 0 0")
+                journey(None, "PASS journey complete")
+                self.assertEqual(journey.valid(True), sizes == [1024])
+                self.assertEqual(journey.readback, 2048)
+
     def test_two_front_cards_in_different_windows_do_not_mask_the_peak(self):
         module = runpy.run_path(str(Path(__file__).with_name("perf-report.py")))
         shell = module["Journey"]()

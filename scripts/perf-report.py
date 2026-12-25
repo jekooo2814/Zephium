@@ -192,6 +192,7 @@ class Journey:
         self.invalid = False
         self.photos = 0
         self.readback = 0
+        self.photo_read = False
         self.holdings = {}
         self.allocations = {}
         self.phase = ""
@@ -218,9 +219,11 @@ class Journey:
             elif photo := re.fullmatch(r"MEASURE photo ([a-zA-Z0-9_-]{1,80})", line):
                 self.invalid |= bool(self.photo)
                 self.photo = photo[1]
+                self.photo_read = False
                 self.photos += 1
             elif raster := re.fullmatch(r"MEASURE readback ([0-9]{1,15})", line):
-                self.invalid |= not self.photo
+                self.invalid |= not self.photo or self.photo_read or int(raster[1]) == 0
+                self.photo_read = True
                 self.readback = max(self.readback, int(raster[1]))
             elif re.fullmatch(r"(PASS|FAIL) [a-zA-Z0-9 -]{1,80}", line):
                 self.step = line
@@ -242,7 +245,7 @@ class Journey:
                 levels = self.levels.setdefault(self.scene, [0, None])
                 levels[0] = max(levels[0], value)
             if line == "MEASURE resumed":
-                self.invalid |= not self.photo
+                self.invalid |= not self.photo or not self.photo_read
                 self.photo = ""
             if line.startswith("MEASURE end "):
                 if not end or end[1] != self.scene or self.photo:
