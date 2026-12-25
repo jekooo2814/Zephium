@@ -213,8 +213,8 @@ function answerSnapshot(find, listed, sized) {
     }
     if (quantities.length === 2 && !apply(item, nodes, [8])) {
       const from = quantities[0], to = quantities[1];
-      const amount = (node) => read(node, ".dDoNo,[data-attrid=amount],[itemprop=value]", 64);
-      const label = (node) => read(node, "option:checked,[data-attrid=unit],[itemprop=unitText]", 96);
+      const amount = (node) => field(oneVisible(node, ".dDoNo,[data-attrid=amount],[itemprop=value]"), 64);
+      const label = (node) => field(oneVisible(node, "option:checked,[data-attrid=unit],[itemprop=unitText]"), 96);
       add({
         kind: "units",
         from: amount(from), from_unit: label(from),
