@@ -17,7 +17,7 @@ print("MEASURE ready", flush=True)
 for line in sys.stdin:
     if line.strip() == "quit":
         sys.exit(int(sys.argv[1]))
-    if line.strip() == "pan" and sys.argv[3]:
+    if line.strip() == "pair" and sys.argv[3]:
         print("MEASURE", sys.argv[3], flush=True)
     print("MEASURE pair " + sys.argv[2] if line.strip() == "pair" else "MEASURE " + line.strip(), flush=True)
 """
@@ -46,6 +46,6 @@ for line in sys.stdin:
                 self.exercise(0, count)
 
     def test_failure_markers_are_not_hidden_by_later_samples(self):
-        for marker in ("failed", "unknown"):
+        for marker in ("failed", "unknown", "slow page"):
             with self.subTest(marker=marker), self.assertRaisesRegex(RuntimeError, marker):
                 self.exercise(0, marker=marker)
