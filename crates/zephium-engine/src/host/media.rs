@@ -209,10 +209,14 @@ pub(super) const MEDIA_ACTION_JS: &str = r#"(async (action, value) => {
       if (standardPip(el))
         await doc.exitPictureInPicture();
       else if (el.webkitPresentationMode === 'picture-in-picture') el.webkitSetPresentationMode('inline');
+      else if (el.disablePictureInPicture || !(el.videoWidth > 0)) return false;
       else if (doc.pictureInPictureEnabled && typeof el.requestPictureInPicture === 'function')
         await el.requestPictureInPicture();
-      else if (typeof el.webkitSetPresentationMode === 'function')
+      else if (typeof el.webkitSetPresentationMode === 'function' &&
+               typeof el.webkitSupportsPresentationMode === 'function' &&
+               el.webkitSupportsPresentationMode('picture-in-picture'))
         el.webkitSetPresentationMode('picture-in-picture');
+      else return false;
     }
     return true;
   } catch { return false; }

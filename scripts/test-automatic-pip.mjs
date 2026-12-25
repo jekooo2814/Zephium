@@ -126,6 +126,26 @@ function mediaContext(doc) {
   return { document: doc, navigator: {}, window: { setTimeout, clearTimeout } };
 }
 
+test('manual PiP rechecks availability on entry but still allows exit', async () => {
+  const { doc, video } = fixture();
+  const act = runInNewContext(action, mediaContext(doc));
+  video.disablePictureInPicture = true;
+  assert.equal(await act('pip', 0), false);
+  assert.equal(doc.pictureInPictureElement, null);
+  video.disablePictureInPicture = false;
+  doc.pictureInPictureEnabled = false;
+  assert.equal(await act('pip', 0), false);
+  let mode = 'inline';
+  video.webkitSetPresentationMode = value => { mode = value; };
+  video.webkitSupportsPresentationMode = () => false;
+  assert.equal(await act('pip', 0), false);
+  assert.equal(mode, 'inline');
+  video.webkitPresentationMode = 'picture-in-picture';
+  mode = video.webkitPresentationMode;
+  assert.equal(await act('pip', 0), true);
+  assert.equal(mode, 'inline');
+});
+
 test('the first report skips listeners and a follow-up reuses the same roots', async () => {
   const { doc } = fixture();
   const context = mediaContext(doc);
