@@ -1,8 +1,6 @@
 import json
 from pathlib import Path
 
-from playwright.sync_api import sync_playwright
-
 
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURES = ROOT / "crates/zephium-search/tests/fixtures/answers"
@@ -54,6 +52,8 @@ def replay(engine, fixtures=FIXTURES):
 
 
 if __name__ == "__main__":
+    from playwright.sync_api import sync_playwright
+
     with sync_playwright() as playwright:
         for engine in (playwright.chromium, playwright.webkit):
             replay(engine)
