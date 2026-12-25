@@ -10,20 +10,20 @@ from unittest.mock import patch
 
 
 class FrameMeasurement(unittest.TestCase):
-    def exercise(self, status):
+    def exercise(self, status, pages="2"):
         program = """
 import sys
 print("MEASURE ready", flush=True)
 for line in sys.stdin:
     if line.strip() == "quit":
         sys.exit(int(sys.argv[1]))
-    print("MEASURE", line.strip(), flush=True)
+    print("MEASURE pair " + sys.argv[2] if line.strip() == "pair" else "MEASURE " + line.strip(), flush=True)
 """
         start = subprocess.Popen
 
         def launch(command, **kwargs):
             if command[0] == "fixture-shell":
-                command = [sys.executable, "-c", program, str(status)]
+                command = [sys.executable, "-c", program, str(status), pages]
             return start(command, **kwargs)
 
         script = Path(__file__).with_name("measure-frames.py")
@@ -37,3 +37,8 @@ for line in sys.stdin:
         self.exercise(0)
         with self.assertRaisesRegex(RuntimeError, "exit 7"):
             self.exercise(7)
+
+    def test_pair_requires_two_presented_pages(self):
+        for count in ("0", "1", "20"):
+            with self.subTest(count=count), self.assertRaisesRegex(RuntimeError, "two live pages"):
+                self.exercise(0, count)

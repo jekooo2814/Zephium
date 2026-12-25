@@ -26,7 +26,10 @@ with temporary_profile("zephium-frames-") as folder, (folder / "err").open("wb")
         try:
             wait("ready"); print(f"start: {rss():.0f} MiB resident")
             for scene in ("cards", "pair"):
-                print(ask(scene)); print(f"{scene}: {rss():.0f} MiB resident")
+                response = ask(scene)
+                if scene == "pair" and response != "MEASURE pair 2":
+                    raise RuntimeError("Frame measurement requires two live pages")
+                print(response); print(f"{scene}: {rss():.0f} MiB resident")
                 for n in range(3):
                     for how in ("pan", "zoom"): print(f"{scene} {n+1}", ask(how))
             app.stdin.write(b"quit\n"); app.stdin.flush(); app.wait(timeout=30)
