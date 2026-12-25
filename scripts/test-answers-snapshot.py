@@ -31,11 +31,18 @@ def unique_samples(pairs):
 
 
 def replay(engine, fixtures=FIXTURES):
+    pages = {path.stem for path in fixtures.glob("*.html")}
+    snapshots = {path.stem for path in fixtures.glob("*.json")}
+    if pages != snapshots:
+        raise AssertionError(f"Unpaired answer fixtures: {sorted(pages ^ snapshots)}")
+    if not pages:
+        raise AssertionError(f"No answer fixtures in {fixtures}")
     browser = engine.launch(headless=True)
     try:
         page = browser.new_page(offline=True, service_workers="block")
         page.route("**/*", lambda route: route.abort())
-        for fixture in sorted(fixtures.glob("*.html")):
+        for name in sorted(pages):
+            fixture = fixtures / f"{name}.html"
             try:
                 expected = json.loads(fixture.with_suffix(".json").read_text(encoding="utf-8"),
                                       object_pairs_hook=unique_samples)

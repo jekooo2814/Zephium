@@ -27,3 +27,14 @@ class AnswerSamples(unittest.TestCase):
                     AssertionError, "sample.html: duplicate answer sample: clock"
                 ):
                     replay(engine, root)
+
+    def test_empty_or_unpaired_fixtures_fail_before_launch(self):
+        for files in ([], ["sample.json"], ["sample.html"]):
+            with self.subTest(files=files), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                for name in files:
+                    (root / name).write_text("{}", encoding="utf-8")
+                engine = Mock()
+                with self.assertRaisesRegex(AssertionError, "answer fixtures"):
+                    replay(engine, root)
+                engine.launch.assert_not_called()
