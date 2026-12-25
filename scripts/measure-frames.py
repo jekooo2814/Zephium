@@ -29,7 +29,10 @@ with temporary_profile("zephium-frames-") as folder, (folder / "err").open("wb")
                 print(ask(scene)); print(f"{scene}: {rss():.0f} MiB resident")
                 for n in range(3):
                     for how in ("pan", "zoom"): print(f"{scene} {n+1}", ask(how))
-            app.stdin.write(b"quit\n"); app.stdin.flush(); app.wait(timeout=30); print("exit", app.returncode)
+            app.stdin.write(b"quit\n"); app.stdin.flush(); app.wait(timeout=30)
+            print("exit", app.returncode)
+            if app.returncode:
+                raise RuntimeError(f"Frame measurement failed (exit {app.returncode})")
         finally:
             if app.poll() is None:
                 app.stdin.close()
