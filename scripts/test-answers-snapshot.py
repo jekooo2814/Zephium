@@ -12,25 +12,38 @@ SCRIPTS = "\n".join((HOST / name).read_text(encoding="utf-8")
 PROJECT = """
 html => {
   const page = new DOMParser().parseFromString(html, "text/html");
-  return Object.fromEntries([...page.querySelectorAll("template[id]")].map(sample => {
+  return [...page.querySelectorAll("template[id]")].map(sample => {
     const document = new DOMParser().parseFromString(
       '<div id="search">' + sample.innerHTML + '</div>', 'text/html');
     const apply = Reflect.apply;
 """ + SCRIPTS + """
     return [sample.id, results("google", 0).slice(1).replace(/^<!--settled-->/, "")];
-  }));
+  });
 }
 """
 
 
-def replay(engine):
+def unique_samples(pairs):
+    samples = {}
+    for name, value in pairs:
+        if name in samples:
+            raise ValueError(f"duplicate answer sample: {name}")
+        samples[name] = value
+    return samples
+
+
+def replay(engine, fixtures=FIXTURES):
     browser = engine.launch(headless=True)
     try:
         page = browser.new_page(offline=True, service_workers="block")
         page.route("**/*", lambda route: route.abort())
-        for fixture in sorted(FIXTURES.glob("*.html")):
-            expected = json.loads(fixture.with_suffix(".json").read_text(encoding="utf-8"))
-            actual = page.evaluate(PROJECT, fixture.read_text(encoding="utf-8"))
+        for fixture in sorted(fixtures.glob("*.html")):
+            try:
+                expected = json.loads(fixture.with_suffix(".json").read_text(encoding="utf-8"),
+                                      object_pairs_hook=unique_samples)
+                actual = unique_samples(page.evaluate(PROJECT, fixture.read_text(encoding="utf-8")))
+            except ValueError as error:
+                raise AssertionError(f"{engine.name} {fixture.name}: {error}") from error
             changed = [key for key in actual.keys() | expected.keys()
                        if actual.get(key) != expected.get(key)]
             if changed:
