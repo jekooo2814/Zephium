@@ -431,7 +431,6 @@ function results(engine, tileLimit) {
         if (told[j].length <= 2048 && apply(test, far, [told[j]])) return told[j];
       for (let j = 0; j < 5; j++)
         if (told[j].length <= 24576 && apply(test, near, [told[j]])) return told[j];
-      return "";
     }
     return "";
   }
