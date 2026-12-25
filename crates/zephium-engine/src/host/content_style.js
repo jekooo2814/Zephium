@@ -491,7 +491,7 @@
   function restorePicked() {
     for (const entry of picked.splice(0)) {
       const element = entry.element.deref();
-      if (!element || element.style.getPropertyValue("display") !== "none") continue;
+      if (!element || element.style.getPropertyValue("display") !== "none" || element.style.getPropertyPriority("display") !== "important") continue;
       if (entry.value) element.style.setProperty("display", entry.value, entry.priority);
       else element.style.removeProperty("display");
     }

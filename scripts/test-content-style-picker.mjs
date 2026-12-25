@@ -267,3 +267,19 @@ test('open roots share only scoped hides and pause clears even detached roots', 
   assert.equal(sheet.text, '');
   assert.equal(idle.size, 0);
 });
+
+test('ending a pick preserves a newer display:none set by the page', () => {
+  const { api, victim, listeners } = fixture();
+  const { token, url } = api.inspect();
+  victim.style.setProperty('display', 'flex');
+  assert.ok(api.startPicker(token, url, '0000000000000001'));
+  listeners.get('click')({
+    isTrusted: true, clientX: 50, clientY: 30,
+    preventDefault() {}, stopImmediatePropagation() {},
+  });
+  assert.equal(victim.style.getPropertyPriority('display'), 'important');
+  victim.style.setProperty('display', 'none');
+  api.stopPicker(token, url);
+  assert.equal(victim.style.getPropertyValue('display'), 'none');
+  assert.equal(victim.style.getPropertyPriority('display'), '');
+});
