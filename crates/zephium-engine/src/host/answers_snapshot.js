@@ -244,13 +244,20 @@ function answerSnapshot(find, listed, sized) {
   }
   // Two sides that meet: how it ended, or when they do.
   const meets = list(search, ".imspo_mt__mtc-no", 8, (meet) => {
-    const sides = list(meet, "tr:has(.imspo_mt__tt-w):has(img)", 3, (side) => {
+    const teams = apply(many, meet, ["tr:has(.imspo_mt__tt-w):has(img)"]);
+    if (apply(item, teams, [8])) return;
+    const sides = noPrototype([], null);
+    for (let i = 0; i < 8; i++) {
+      const side = apply(item, teams, [i]);
+      if (!side) break;
+      if (!visible(side)) continue;
+      if (sides.length === 2) return;
       const badge = attribute(select(side, "img"), "src");
-      return {
+      sides[sides.length] = noPrototype({
         name: read(side, ".IeDtIc", 96), score: read(side, ".imspo_mt__t-sc .imspo_mt__tt-w", 12),
         badge: badge && apply(test, /^\/\/ssl\./, [badge]) ? "https:" + badge : undefined,
-      };
-    });
+      }, null);
+    }
     const recap = select(meet, 'a[href^="/goto?"]');
     if (sides.length === 2) return {
       sides, state: read(meet, ".imspo_mt__match-status", 48),
