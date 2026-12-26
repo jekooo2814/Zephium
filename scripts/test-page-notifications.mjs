@@ -8,7 +8,7 @@ function documentWith(secure, topFrame = true) {
     const env = {
         location: {protocol: "https:"}, isSecureContext: secure,
         document, navigator: {userActivation: {isActive: false}},
-        Event, EventTarget, CustomEvent, queueMicrotask, setTimeout() {},
+        Event, EventTarget, CustomEvent, structuredClone, queueMicrotask, setTimeout() {},
         webkit: {messageHandlers: {zephiumNotice: {postMessage(data) {
             sent.push(JSON.parse(data));
         }}}}
@@ -36,6 +36,13 @@ assert.equal(blocked.data, 42);
 assert.equal(errors, 0);
 await Promise.resolve();
 assert.equal(errors, 1);
+const payload = { items: [1] };
+const snapshot = new Notice("Snapshot", {data: payload});
+payload.items[0] = 2;
+assert.equal(snapshot.data.items[0], 1);
+assert.equal(Reflect.set(snapshot, "data", 3), false);
+assert.equal(new Notice("Empty").data, null);
+assert.throws(() => new Notice("Invalid", {data: () => {}}), {name: "DataCloneError"});
 assert.equal(await Notice.requestPermission(), "default");
 assert.deepEqual(sent, []);
 env.navigator.userActivation.isActive = true;
