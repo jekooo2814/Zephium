@@ -214,8 +214,8 @@ function answerSnapshot(find, listed, sized) {
       from: read(currency, "[data-attrid=from_amount]", 64) ||
         (named ? (amount && amount[2] === firstText ? amount[1] : undefined) : firstText),
       from_unit: read(currency, "[data-attrid=from_unit]", 96) || (named ? firstText : read(currency, ".MWvIVe", 96)),
-      to: read(currency, ".DFlfde.SwHCTb,[data-attrid=to_amount]", 64),
-      to_unit: read(currency, ".MWvIVe[role],.DFlfde ~ .MWvIVe,.SwHCTb + span,[data-attrid=to_unit]", 96),
+      to: field(oneVisible(currency, ".DFlfde.SwHCTb,[data-attrid=to_amount]"), 64),
+      to_unit: field(oneVisible(currency, ".MWvIVe[role],.DFlfde ~ .MWvIVe,.SwHCTb + span:not(.DFlfde):not([data-attrid=to_amount]),[data-attrid=to_unit]"), 96),
     });
   }
   const quantity = find("#search .vk_c_dct");
