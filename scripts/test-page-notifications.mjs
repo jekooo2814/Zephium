@@ -76,3 +76,10 @@ notice.addEventListener("show", () => order.push("listener"));
 notice.onshow = () => order.push("new");
 notice.dispatchEvent(new Event("show"));
 assert.deepEqual(order, ["new", "listener"]);
+
+// Only a literal false from the attribute cancels a cancelable event.
+notice.onclick = () => false;
+assert.equal(notice.dispatchEvent(new Event("click", {cancelable: true})), false);
+assert.equal(notice.dispatchEvent(new Event("click")), true);
+notice.onclick = () => 0;
+assert.equal(notice.dispatchEvent(new Event("click", {cancelable: true})), true);

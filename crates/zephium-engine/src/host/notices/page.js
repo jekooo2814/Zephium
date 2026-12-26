@@ -13,7 +13,7 @@
     const handler = (name) => {
         const callbacks = new WeakMap();
         function dispatch(event) {
-            return Reflect.apply(callbacks.get(this), this, [event]);
+            if (Reflect.apply(callbacks.get(this), this, [event]) === false) event.preventDefault();
         }
         return {
             get() { return callbacks.get(this) ?? null; },
