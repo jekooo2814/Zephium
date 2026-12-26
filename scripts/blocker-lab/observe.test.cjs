@@ -10,10 +10,10 @@ function probe(host, resources = []) {
       documentElement: {scrollWidth: 1280, scrollHeight: 900}, images: [],
       querySelector: () => null, querySelectorAll: () => [],
     },
-    performance: {
+    performance: Object.assign(new EventTarget(), {
       getEntriesByType: type => type === 'resource' ? resources : [{loadEventEnd: 400}],
       getEntriesByName: () => [], now: () => 1000, setResourceTimingBufferSize() {},
-    },
+    }),
     addEventListener: (key, fn) => events[key] = fn,
     console: {error() {}}, location: new URL('https://' + host + '/watch'),
     innerWidth: 1280, innerHeight: 900, scrollY: 0, URL, HTMLScriptElement: class {}, HTMLImageElement: class {},
@@ -68,4 +68,11 @@ function probe(host, resources = []) {
   assert.equal(read().wall, 0);
   shown = 1;
   assert.equal(read().wall, 1);
+}
+
+{
+  const {page, read} = probe('news.example');
+  assert.equal(read().overflow, 0);
+  page.performance.dispatchEvent(new Event('resourcetimingbufferfull'));
+  assert.equal(read().overflow, 1);
 }

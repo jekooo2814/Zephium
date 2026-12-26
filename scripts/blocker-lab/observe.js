@@ -9,7 +9,7 @@
   const error = console.error.bind(console);
   console.error = (...args) => { count.consoleErrors++; return error(...args); };
   performance.setResourceTimingBufferSize(4096);
-  event('resourcetimingbufferfull', () => count.overflow++);
+  performance.addEventListener('resourcetimingbufferfull', () => count.overflow++);
 
   const watch = location.hostname === 'www.youtube.com' && location.pathname === '/watch';
   const video = {pre: 0, mid: 0, motion: null, content: null, seek: 0, resumed: 0, seconds: 0};
