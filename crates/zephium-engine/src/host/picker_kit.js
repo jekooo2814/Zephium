@@ -31,7 +31,13 @@ const pickerKit = (() => {
   const capital = text => text.charAt(0).toUpperCase() + text.slice(1);
   // A readable name for the hide list: its words, else the element's kind.
   function describe(element) {
-    const found = words(element.getAttribute("id")) || Array.from(element.classList).map(words).find(Boolean) || "";
+    let found = words(element.getAttribute("id"));
+    if (!found) {
+      for (const name of element.classList) {
+        found = words(name);
+        if (found) break;
+      }
+    }
     return capital(found || NAMES[element.localName] || "Section");
   }
 
@@ -42,7 +48,11 @@ const pickerKit = (() => {
     const id = element.getAttribute("id");
     if (id && id.length <= 128) selector = `[id="${cssString(id)}"]`;
     else {
-      const classes = Array.from(element.classList).filter(c => c.length <= 80 && !/^(css|jsx|sc)-/.test(c)).slice(0, 2);
+      const classes = [];
+      for (const name of element.classList) {
+        if (name.length <= 80 && !/^(css|jsx|sc)-/.test(name)) classes.push(name);
+        if (classes.length === 2) break;
+      }
       if (classes.length) selector = classes.map(c => `[class~="${cssString(c)}"]`).join("");
     }
     // A bounded ancestor path is the fallback, with its instability exposed to

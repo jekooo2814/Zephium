@@ -191,6 +191,26 @@ test('ending a picking session restores an element hidden only for it', () => {
   );
 });
 
+test('picker stops reading classes once the selector and label are known', () => {
+  class Element {}
+  class Document {
+    querySelectorAll() { return [target]; }
+  }
+  const target = Object.assign(new Element(), {
+    localName: 'aside', getAttribute: () => null,
+    classList: ['css-123', 'promo-banner', 'wide', 'unused'],
+  });
+  let reads = 0;
+  Object.defineProperty(target.classList, 3, { get() { reads++; return 'unused'; } });
+  const kit = runInNewContext(source('picker_kit.js') + '\npickerKit', {
+    Document, Element, document: new Document(),
+  });
+  const pick = kit.candidate(target);
+  assert.equal(pick.selector, '[class~="promo-banner"][class~="wide"]');
+  assert.equal(pick.label, 'Promo banner');
+  assert.equal(reads, 0);
+});
+
 test('positional picks bound the walk even when siblings have different tags', () => {
   class Element {}
   class Document {
