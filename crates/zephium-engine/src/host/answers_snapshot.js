@@ -167,15 +167,32 @@ function answerSnapshot(find, listed, sized) {
       place: place[1],
     });
   }
+  // A converter must have exactly two visible rows. Reject larger layouts
+  // if the bounded scan cannot rule out another visible row.
+  const visiblePair = (root, selector) => {
+    if (!visible(root)) return;
+    const nodes = apply(many, root, [selector]);
+    if (apply(item, nodes, [8])) return;
+    const pair = noPrototype([], null);
+    for (let i = 0; i < 8; i++) {
+      const node = apply(item, nodes, [i]);
+      if (!node) break;
+      if (!visible(node)) continue;
+      if (pair.length === 2) return;
+      pair[pair.length] = node;
+    }
+    if (pair.length === 2) return pair;
+  };
   const zones = find('[data-attrid=time_converter],[data-attrid=time_zone_converter]');
-  if (visible(zones)) {
-    const pair = list(zones, '[role=row],[data-attrid=time_zone]', 3, (row) => ({
+  const pair = visiblePair(zones, '[role=row],[data-attrid=time_zone]');
+  if (pair) {
+    const zone = (row) => ({
       kind: "time", clock: field(oneVisible(row, "time,[data-attrid=time]"), 24),
       place: field(oneVisible(row, "[data-attrid=location],[data-attrid=zone],[role=rowheader]"), 96),
-    }));
-    if (pair.length === 2 && pair[0].place !== pair[1].place &&
-        pair[0].clock && pair[1].clock && pair[0].place && pair[1].place) {
-      add(pair[0]); add(pair[1]);
+    });
+    const from = zone(pair[0]), to = zone(pair[1]);
+    if (from.place !== to.place && from.clock && to.clock && from.place && to.place) {
+      add(from); add(to);
     }
   }
   const result = find("#cwos");
@@ -203,24 +220,16 @@ function answerSnapshot(find, listed, sized) {
   }
   const quantity = find("#search .vk_c_dct");
   const unit = find("#NotFQb,#search [data-attrid=unit_converter]") || (quantity && within(quantity, ".vk_c"));
-  if (visible(unit)) {
-    const nodes = apply(many, unit, [".vk_c_dct,.rpnBye,[data-attrid=quantity],[role=row]:has([itemprop=unitText])"]);
-    const quantities = noPrototype([], null);
-    for (let i = 0; i < 8 && quantities.length < 3; i++) {
-      const node = apply(item, nodes, [i]);
-      if (!node) break;
-      if (visible(node)) quantities[quantities.length] = node;
-    }
-    if (quantities.length === 2 && !apply(item, nodes, [8])) {
-      const from = quantities[0], to = quantities[1];
-      const amount = (node) => field(oneVisible(node, ".dDoNo,[data-attrid=amount],[itemprop=value]"), 64);
-      const label = (node) => field(oneVisible(node, "option:checked,[data-attrid=unit],[itemprop=unitText]"), 96);
-      add({
-        kind: "units",
-        from: amount(from), from_unit: label(from),
-        to: amount(to), to_unit: label(to),
-      });
-    }
+  const quantities = visiblePair(unit, ".vk_c_dct,.rpnBye,[data-attrid=quantity],[role=row]:has([itemprop=unitText])");
+  if (quantities) {
+    const from = quantities[0], to = quantities[1];
+    const amount = (node) => field(oneVisible(node, ".dDoNo,[data-attrid=amount],[itemprop=value]"), 64);
+    const label = (node) => field(oneVisible(node, "option:checked,[data-attrid=unit],[itemprop=unitText]"), 96);
+    add({
+      kind: "units",
+      from: amount(from), from_unit: label(from),
+      to: amount(to), to_unit: label(to),
+    });
   }
   const dictionary = find('[data-dobid="hdw"]');
   if (visible(dictionary)) {

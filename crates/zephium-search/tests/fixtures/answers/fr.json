@@ -18,6 +18,7 @@
   "consent-localized": "<main><p>Before you continue</p></main>",
   "redirect": "<main><article><h2><a href=\"/goto?url=CAESfirst&amp;gsessionid=test\" data-result-address=\"exemple.fr › Livres\" data-result-site=\"Bibliothèque\" data-result-icon=\"\">Le catalogue</a></h2><p></p></article></main>",
   "conversion": "<main><p>100 Euro équivaut à106,86Dollar américain</p><p></p></main><!--answers:[{\"kind\":\"currency\",\"from\":\"100\",\"from_unit\":\"Euro\",\"to\":\"106,86\",\"to_unit\":\"Dollar américain\"}]-->",
+  "zones-ambiguous": "<main><p>CET15:00EST09:00UTC14:00</p><p></p></main>",
   "zones": "<main><p>CET15:00EST09:00</p><p></p></main><!--answers:[{\"kind\":\"time\",\"clock\":\"15:00\",\"place\":\"CET\"},{\"kind\":\"time\",\"clock\":\"09:00\",\"place\":\"EST\"}]-->",
   "roles": "<main><p>Tour EiffelHauteur330 m</p><p></p></main><!--answers:[{\"kind\":\"panel\",\"name\":\"Tour Eiffel\",\"people\":[],\"facts\":[{\"id\":\"kc:/location/structure:height\",\"label\":\"Hauteur\",\"value\":\"330 m\"}],\"watch\":[],\"profiles\":[]}]-->",
   "local": "<main><p>Heure à Tokyo12:34</p><p></p></main><!--answers:[{\"kind\":\"time\",\"clock\":\"12:34\",\"place\":\"Tokyo\"}]-->",
