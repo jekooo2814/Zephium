@@ -65,9 +65,13 @@
       if (active(video)) return false;
       if (video.paused || video.ended || video.readyState < 2 || video.muted || video.volume === 0
         || video.disablePictureInPicture || video.videoWidth === 0 || video.videoHeight === 0) continue;
-      if (!(doc.pictureInPictureEnabled && typeof video.requestPictureInPicture === 'function')
-        && !(typeof video.webkitSupportsPresentationMode === 'function'
-          && video.webkitSupportsPresentationMode('picture-in-picture'))) continue;
+      if (!(doc.pictureInPictureEnabled && typeof video.requestPictureInPicture === 'function')) {
+        try {
+          if (typeof video.webkitSetPresentationMode !== 'function'
+            || typeof video.webkitSupportsPresentationMode !== 'function'
+            || !video.webkitSupportsPresentationMode('picture-in-picture')) continue;
+        } catch { continue; }
+      }
       const rect = video.getBoundingClientRect();
       if (rect.width < 160 || rect.height < 90 || rect.bottom <= 0 || rect.right <= 0
         || rect.top >= doc.defaultView.innerHeight || rect.left >= doc.defaultView.innerWidth) continue;

@@ -126,6 +126,22 @@ function mediaContext(doc) {
   return { document: doc, navigator: {}, window: { setTimeout, clearTimeout } };
 }
 
+test('automatic PiP skips incomplete or throwing WebKit players', async () => {
+  for (const missing of [true, false]) {
+    const { doc, video, run } = fixture();
+    const other = { ...video, requestPictureInPicture: undefined,
+      webkitSupportsPresentationMode() {
+        if (!missing) throw new Error('unavailable');
+        return true;
+      },
+    };
+    if (!missing) other.webkitSetPresentationMode = () => {};
+    doc.nodes.unshift(other);
+    assert.equal(await run('leave', 1), true);
+    assert.equal(doc.pictureInPictureElement, video);
+  }
+});
+
 test('unavailable WebKit PiP keeps the playing media report usable', async () => {
   const { doc, video } = fixture();
   doc.pictureInPictureEnabled = false;
