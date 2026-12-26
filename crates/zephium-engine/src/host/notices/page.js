@@ -38,15 +38,16 @@
         }
         constructor(title, options = {}) {
             super();
-            if (permission !== "granted") {
-                queueMicrotask(() => this.dispatchEvent(new Event("error")));
-                return;
-            }
+            if (!arguments.length) throw new TypeError("Notification requires a title");
             Object.defineProperties(this, {
                 title: {value: String(title).slice(0,240).toWellFormed()},
                 body: {value: String(options?.body ?? "").slice(0,720).toWellFormed()}
             });
             this.data = options?.data;
+            if (permission !== "granted") {
+                queueMicrotask(() => this.dispatchEvent(new Event("error")));
+                return;
+            }
             if (current) current.close();
             current = this;
             next++;
