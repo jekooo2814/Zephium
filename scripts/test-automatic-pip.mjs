@@ -468,3 +468,17 @@ test('fullscreen frames keep their videos out of automatic PiP until exit', asyn
     assert.equal(child.doc.pictureInPictureElement, child.video);
   }
 });
+
+test('fullscreen frames also exclude nested players until exit', async () => {
+  const parent = fixture(), child = fixture(), nested = fixture();
+  parent.doc.nodes = [{ localName: 'iframe', contentDocument: child.doc }];
+  const frame = { localName: 'iframe', contentDocument: nested.doc };
+  child.doc.nodes = [frame];
+  child.doc.webkitFullscreenElement = frame;
+  assert.equal(await parent.run('leave', 1), false);
+  assert.equal(nested.doc.pictureInPictureElement, null);
+  await parent.run('return', 2);
+  child.doc.webkitFullscreenElement = null;
+  assert.equal(await parent.run('leave', 3), true);
+  assert.equal(nested.doc.pictureInPictureElement, nested.video);
+});

@@ -40,6 +40,8 @@
   let docCount = 1, nodeCount = 0;
   for (let index = 0; index < documents.length; index++) {
     const root = documents[index], doc = root.ownerDocument || root;
+    if (doc.pictureInPictureElement) return false;
+    if (doc.fullscreenElement || doc.webkitFullscreenElement) continue;
     const walker = doc.createTreeWalker(root, 1);
     let node;
     while (nodeCount < 4096 && (node = walker.nextNode())) {
@@ -57,8 +59,6 @@
         }
       } catch {}
     }
-    if (doc.pictureInPictureElement) return false;
-    if (doc.fullscreenElement || doc.webkitFullscreenElement) continue;
     const videos = root.querySelectorAll('video');
     for (let i = 0; i < videos.length && i < 32; i++) {
       const video = videos[i];
