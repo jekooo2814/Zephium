@@ -204,7 +204,7 @@ function answerSnapshot(find, listed, sized) {
   const currency = find("#knowledge-currency__updatable-data-column,[data-attrid=currency_converter]") || (exchange && within(exchange, ".card-section"));
   if (visible(currency)) {
     // Some layouts put the currency name alone in the first span.
-    const firstLabel = select(currency, ".vLqKYe");
+    const firstLabel = oneVisible(currency, ".vLqKYe");
     const firstText = field(firstLabel, 96);
     const named = firstText && apply(test, /[a-zÀ-ž]/i, [firstText]);
     const sentence = named && field(apply(parent, firstLabel, []), 192);
