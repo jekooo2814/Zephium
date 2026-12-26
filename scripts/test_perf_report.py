@@ -51,6 +51,17 @@ print("shutdown reason", file=sys.stderr)
         self.assertNotIn("MEASURE", err.getvalue())
         self.assertRegex(out.getvalue(), r"Quit wait \d+ ms")
 
+    def test_failure_after_clean_is_not_lost(self):
+        out, err = StringIO(), StringIO()
+        with self.assertRaisesRegex(RuntimeError, "Measurement failed"):
+            self.exercise('print("MEASURE failed")', out, err)
+        self.assertIn("shutdown reason", err.getvalue())
+
+    def test_verbose_shutdown_can_finish_with_a_full_pipe(self):
+        out, err = StringIO(), StringIO()
+        self.exercise('print("x" * 2000000)', out, err)
+        self.assertEqual(err.getvalue(), "")
+
     def test_success_only_prints_timing(self):
         out, err = StringIO(), StringIO()
         self.exercise("", out, err)

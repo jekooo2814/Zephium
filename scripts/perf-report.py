@@ -126,6 +126,10 @@ def launch(parent, mode, idle, binary, log):
                     log.write(raw)
                     continue
                 line = raw.rstrip()
+                if line == b"MEASURE failed":
+                    raise RuntimeError("Measurement failed")
+                if clean:
+                    continue
                 if line in MARKERS:
                     timings.setdefault(MARKERS[line], (received - started) * 1000)
                     if line == b"MEASURE interactive" and idle:
@@ -144,10 +148,13 @@ def launch(parent, mode, idle, binary, log):
                     app.stdin.write(b"quit\n")
                     app.stdin.flush()
                 elif line == b"MEASURE clean":
+                    # Keep draining stdout during the five-second shutdown grace
+                    # period so a full pipe cannot block the shell's exit.
                     clean = True
-                    break
-                elif line == b"MEASURE failed":
-                    raise RuntimeError("Measurement failed")
+                    watchdog.cancel()
+                    watchdog.join()
+                    watchdog = threading.Timer(5, app.kill)
+                    watchdog.start()
         finally:
             watchdog.cancel()
             if app.poll() is None:
