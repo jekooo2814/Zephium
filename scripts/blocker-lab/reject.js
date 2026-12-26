@@ -23,7 +23,7 @@
   const consentPage = location.hostname.startsWith('consent.');
   const about = /cookie|consent|privacy|ciastecz|zgod|prywatn|datenschutz|einwilligung|données|confidentialité|traceurs|privacidad|consentimiento/i;
   const marked = /cookie|consent|cmp|didomi|onetrust|gdpr|privacy|truste|usercentrics|qc-|sp_message|fc-/i;
-  const clean = s => s.toLowerCase().replace(/\s+/g, ' ').replace(/^[^\p{L}]+|[^\p{L}]+$/gu, '');
+  const clean = s => s.toLowerCase().replace(/\s+/g, ' ').replace(/^[^\p{L}\p{N}\p{Sc}]+|[^\p{L}\p{N}\p{Sc}]+$/gu, '');
   const parent = e => e.parentElement || e.getRootNode()?.host || null;
   // The button has to sit in something that is a consent notice.
   function inNotice(button) {

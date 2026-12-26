@@ -34,7 +34,7 @@ for (const text of ['Reject all', '  Alle ablehnen ', 'Odrzuć wszystkie', 'Tout
   'Do Not Consent', 'Reject Non-Essential']) {
   assert.equal(press(text), 1, text);
 }
-for (const text of ['Accept all', 'Agree', 'Reject all and subscribe', 'Accept only essential cookies',
+for (const text of ['Reject all £2.99', '5€ Reject all', 'Reject all $', 'Accept all', 'Agree', 'Reject all and subscribe', 'Accept only essential cookies',
   'Manage options', 'Save choices', 'OK', 'Zgadzam się', 'Akzeptieren', 'J’accepte']) {
   assert.equal(press(text), 0, text);
 }
