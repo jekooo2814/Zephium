@@ -191,6 +191,7 @@ class Journey:
         self.complete = False
         self.invalid = False
         self.photos = 0
+        self.saw_view = False
         self.readback = 0
         self.photo_read = False
         self.holdings = {}
@@ -216,6 +217,7 @@ class Journey:
                 self.scene, self.step, self.phase = begin[1], "", ""
             elif view := re.fullmatch(r"MEASURE view ([a-zA-Z0-9_-]{1,80})", line):
                 self.step = view[1]
+                self.saw_view = True
             elif photo := re.fullmatch(r"MEASURE photo ([a-zA-Z0-9_-]{1,80})", line):
                 self.invalid |= bool(self.photo)
                 self.photo = photo[1]
@@ -259,6 +261,7 @@ class Journey:
 
     def valid(self, camera):
         return (self.complete and not self.invalid and self.peak > 0
+                and not (camera and self.saw_view)
                 and bool(self.photos) == camera and bool(self.readback) == camera)
 
 

@@ -59,6 +59,23 @@ print("shutdown reason", file=sys.stderr)
 
 
 class SceneMemory(unittest.TestCase):
+    def test_mixed_camera_modes_cannot_pass_as_a_capture_run(self):
+        module = runpy.run_path(str(Path(__file__).with_name("perf-report.py")))
+        for first in (True, False):
+            journey = module["Journey"]()
+            with self.subTest(view_first=first), patch.dict(journey.__call__.__globals__, usage=lambda app: (100, 0)):
+                journey(None, "MEASURE scene look")
+                if first:
+                    journey(None, "MEASURE view light")
+                journey(None, "MEASURE photo dark")
+                journey(None, "MEASURE readback 2048")
+                journey(None, "MEASURE resumed")
+                if not first:
+                    journey(None, "MEASURE view light")
+                journey(None, "MEASURE end look 0 0 0 0 0 0")
+                journey(None, "PASS journey complete")
+                self.assertFalse(journey.valid(True))
+
     def test_each_photo_requires_its_own_nonempty_readback(self):
         module = runpy.run_path(str(Path(__file__).with_name("perf-report.py")))
         for sizes in ([], [0], [1024, 1024], [1024]):
@@ -104,6 +121,8 @@ class SceneMemory(unittest.TestCase):
                     journey(120, "MEASURE photo 26-forty-light")
                     journey(147, "MEASURE readback 16777216")
                     journey(135, "MEASURE resumed")
+                else:
+                    journey(105, "MEASURE view 26-forty-light")
                 journey(999, "PASS https://private.invalid/")
                 journey(110, "MEASURE end look 4194304 1048576 0 0 0 0")
                 self.assertFalse(journey.valid(journey is check))
