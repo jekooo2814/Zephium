@@ -2,6 +2,7 @@
 from contextlib import redirect_stdout
 from io import StringIO
 from pathlib import Path
+import os
 import runpy
 import subprocess
 import sys
@@ -12,11 +13,18 @@ from unittest.mock import patch
 class FrameMeasurement(unittest.TestCase):
     def exercise(self, status, pages="2", marker=""):
         program = """
-import sys
+import os, sys
+if os.getenv("ZEPHIUM_MEASURE_PAIR") == "warm":
+    print("MEASURE restore", flush=True)
+    sys.exit(2)
 print("MEASURE ready", flush=True)
 for line in sys.stdin:
     if line.strip() == "quit":
         sys.exit(int(sys.argv[1]))
+    if line.strip() == "pan" and sys.argv[3] == "panel":
+        print("MEASURE panel 12", flush=True)
+        print("MEASURE pan 34", flush=True)
+        continue
     if line.strip() == "pair" and sys.argv[3]:
         print("MEASURE", sys.argv[3], flush=True)
     print("MEASURE pair " + sys.argv[2] if line.strip() == "pair" else "MEASURE " + line.strip(), flush=True)
@@ -32,8 +40,18 @@ for line in sys.stdin:
         with patch.object(sys, "path", sys.path.copy()), \
                 patch.object(sys, "argv", [str(script), "fixture-shell"]), \
                 patch.object(subprocess, "Popen", launch), \
-                patch("http.server.ThreadingHTTPServer"), redirect_stdout(StringIO()):
+                patch("http.server.ThreadingHTTPServer"), redirect_stdout(StringIO()) as output:
             runpy.run_path(str(script))
+            return output.getvalue()
+
+    def test_frame_run_does_not_enter_warm_profile_handshake(self):
+        with patch.dict(os.environ, {"ZEPHIUM_MEASURE_PAIR": "warm"}):
+            self.exercise(0)
+
+    def test_panel_stats_cannot_satisfy_a_pan_request(self):
+        output = self.exercise(0, marker="panel")
+        self.assertIn("cards 1 MEASURE pan 34", output)
+        self.assertIn("pair 3 MEASURE pan 34", output)
 
     def test_failed_shutdown_after_all_frame_samples_fails_the_run(self):
         self.exercise(0)
