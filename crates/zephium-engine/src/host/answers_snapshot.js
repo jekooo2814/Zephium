@@ -232,11 +232,10 @@ function answerSnapshot(find, listed, sized) {
     // DOM order can reverse for a translated or responsive scoreboard.
     // Require one visible participant and score explicitly on each side.
     const side = (which) => {
-      const names = list(box, ".imso_mh__" + which + "-tm .imso_mh__tm-nm", 2, (team) => ({ name: field(team, 96) }));
-      const scores = list(match, ".imso_mh__" + which + "-tm-sc", 2, (score) => ({ value: field(score, 4) }));
-      if (names.length !== 1 || !names[0].name || scores.length !== 1 ||
-          !apply(test, /^\d{1,3}$/, [scores[0].value])) return;
-      return noPrototype({ id: "kc:/sports/match:score", label: names[0].name, value: scores[0].value }, null);
+      const label = field(oneVisible(box, ".imso_mh__" + which + "-tm .imso_mh__tm-nm"), 96);
+      const value = field(oneVisible(match, ".imso_mh__" + which + "-tm-sc"), 4);
+      if (!label || !apply(test, /^\d{1,3}$/, [value])) return;
+      return noPrototype({ id: "kc:/sports/match:score", label, value }, null);
     };
     const left = side("l"), right = side("r");
     const status = read(box, ".imso_mh__ft-mtch,.imso_mh__lv-mtch", 64);
