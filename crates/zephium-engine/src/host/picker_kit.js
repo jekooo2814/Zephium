@@ -50,17 +50,18 @@ const pickerKit = (() => {
     if (!selector) {
       positional = true;
       const path = [];
+      let remaining = 10000;
       let node = element;
       for (let depth = 0; depth < 8 && node && node !== document.body; depth++, node = node.parentElement) {
         const name = node.localName;
         if (!/^[a-z][a-z0-9-]{0,63}$/.test(name)) return null;
         let index = 1;
         let previous = node.previousElementSibling;
-        while (previous && index <= 10000) {
+        while (previous) {
+          if (--remaining === 0) return null;
           if (previous.localName === name) index++;
           previous = previous.previousElementSibling;
         }
-        if (index > 10000) return null;
         path.unshift(`${name}:nth-of-type(${index})`);
       }
       selector = path.join(" > ");

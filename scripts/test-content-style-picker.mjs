@@ -191,6 +191,29 @@ test('ending a picking session restores an element hidden only for it', () => {
   );
 });
 
+test('positional picks bound the walk even when siblings have different tags', () => {
+  class Element {}
+  class Document {
+    querySelectorAll() { return [target]; }
+  }
+  const target = Object.assign(new Element(), {
+    localName: 'div', classList: [], getAttribute: () => null,
+  });
+  const kit = runInNewContext(source('picker_kit.js') + '\npickerKit', {
+    Document, Element, document: new Document(),
+  });
+  function pick(count, tag) {
+    let previous = null;
+    while (count--) previous = { localName: tag, previousElementSibling: previous };
+    target.previousElementSibling = previous;
+    return kit.candidate(target);
+  }
+  assert.equal(pick(9999, 'div').selector, 'div:nth-of-type(10000)');
+  assert.equal(pick(10000, 'div'), null);
+  assert.equal(pick(9999, 'span').selector, 'div:nth-of-type(1)');
+  assert.equal(pick(10000, 'span'), null);
+});
+
 test('removal works with generic hiding off and queued work respects pause', () => {
   for (const pause of [false, true]) {
     const { api, victim, mutate, flush, idle } = fixture();
