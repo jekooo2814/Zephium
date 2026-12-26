@@ -80,7 +80,7 @@ function answerSnapshot(find, listed, sized) {
       const said = el && attribute(el, "aria-label");
       return said && said.length <= 96 ? said : "";
     };
-    let blows = 0;
+    let rains = 0, blows = 0;
     for (let i = 0; unit && i < 480 && hours.length < 192; i++) {
       const el = apply(item, named, [i]);
       if (!el) break;
@@ -88,7 +88,13 @@ function answerSnapshot(find, listed, sized) {
         apply(test, /^([−-]?\d{1,3})\s*°\s*(C|F)[a-zé]*\s+(.*?(\d{1,2}(?::\d\d)?(?:\s*[ap]m)?))$/i, [label(el)]);
       if (!said || "°" + said[2] !== unit) continue;
       const hour = noPrototype({ at: said[4], temperature: said[1] }, null);
-      const rain = apply(test, /^(\d{1,3})\s*%\s+(.*)$/, [label(apply(item, wet, [hours.length]))]);
+      let chance;
+      while (rains < 480) {
+        chance = apply(item, wet, [rains++]);
+        if (!chance || visible(chance)) break;
+        chance = null;
+      }
+      const rain = apply(test, /^(\d{1,3})\s*%\s+(.*)$/, [label(chance)]);
       if (rain && rain[2] === said[3]) hour.rain = rain[1];
       const blow = apply(item, blown, [blows]);
       const wind = apply(test, /^(\d{1,3}\s*(?:mph|km\/h|m\/s))\s.*?(\S+\s+\d{1,2}(?::\d\d)?(?:\s*[ap]m)?)$/i,
