@@ -39,9 +39,13 @@
         constructor(title, options = {}) {
             super();
             if (!arguments.length) throw new TypeError("Notification requires a title");
+            const text = `${title}`;
+            if (options != null && typeof options !== "object" && typeof options !== "function")
+                throw new TypeError("Notification options must be an object");
+            const body = options?.body;
             Object.defineProperties(this, {
-                title: {value: String(title).slice(0,240).toWellFormed()},
-                body: {value: String(options?.body ?? "").slice(0,720).toWellFormed()},
+                title: {value: text.slice(0,240).toWellFormed()},
+                body: {value: (body === undefined ? "" : `${body}`).slice(0,720).toWellFormed()},
                 data: {value: structuredClone(options?.data ?? null)}
             });
             if (permission !== "granted") {
