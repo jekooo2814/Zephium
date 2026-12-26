@@ -126,6 +126,26 @@ function mediaContext(doc) {
   return { document: doc, navigator: {}, window: { setTimeout, clearTimeout } };
 }
 
+test('unavailable WebKit PiP keeps the playing media report usable', async () => {
+  const { doc, video } = fixture();
+  doc.pictureInPictureEnabled = false;
+  video.webkitSupportsPresentationMode = () => true;
+  const context = mediaContext(doc);
+  const act = runInNewContext(action, context);
+  const report = async () => JSON.parse(await runInNewContext(watch, context)).m;
+  assert.equal((await report()).q, 0, 'no presentation setter');
+  assert.equal(await act('pip', 0), false);
+  video.webkitSetPresentationMode = mode => { video.webkitPresentationMode = mode; };
+  video.webkitSupportsPresentationMode = () => { throw new Error('unavailable'); };
+  const playing = await report();
+  assert.equal(playing.s, 1);
+  assert.equal(playing.q, 0);
+  assert.equal(await act('pip', 0), false);
+  video.webkitSupportsPresentationMode = () => true;
+  assert.equal((await report()).q, 1);
+  assert.equal(await act('pip', 0), true);
+});
+
 test('manual PiP rechecks availability on entry but still allows exit', async () => {
   const { doc, video } = fixture();
   const act = runInNewContext(action, mediaContext(doc));

@@ -61,6 +61,17 @@ const CHOOSE_JS: &str = r#"
     }
     return best;
   }
+  function pipEntry(el) {
+    try {
+      if (el.localName !== 'video' || el.disablePictureInPicture || !(el.videoWidth > 0)) return null;
+      if (el.ownerDocument.pictureInPictureEnabled && typeof el.requestPictureInPicture === 'function')
+        return 'standard';
+      if (typeof el.webkitSetPresentationMode === 'function' &&
+          typeof el.webkitSupportsPresentationMode === 'function' &&
+          el.webkitSupportsPresentationMode('picture-in-picture')) return 'webkit';
+    } catch (_) {}
+    return null;
+  }
   function standardPip(el) {
     var current = el.ownerDocument.pictureInPictureElement;
     if (!current || current === el) return current === el;
@@ -111,19 +122,15 @@ pub(super) const MEDIA_WATCH_JS: &str = r#"(function(last){
     var artist = meta ? String(meta.artist || '').slice(0, 512) : '';
     var duration = isFinite(el.duration) && el.duration > 0 ? Number(el.duration) : null;
     var playing = !el.paused && !el.ended;
-    var video = el.localName === 'video', owner = el.ownerDocument;
+    var video = el.localName === 'video';
     var pip = video && (standardPip(el) ||
         el.webkitPresentationMode === 'picture-in-picture');
-    var canPip = video && !el.disablePictureInPicture && el.videoWidth > 0 &&
-        ((owner.pictureInPictureEnabled && typeof el.requestPictureInPicture === 'function') ||
-         (typeof el.webkitSupportsPresentationMode === 'function' &&
-          el.webkitSupportsPresentationMode('picture-in-picture')));
     var item = hash(String(el.currentSrc || '').slice(0, 2048) + '\n' + title + '\n' + artist);
     var media = {
       t: title, a: artist, d: duration, p: Number(el.currentTime) || 0,
       r: Number(el.playbackRate) || 0, s: playing ? 1 : 0,
       w: playing && el.readyState < 3 ? 1 : 0, e: el.ended ? 1 : 0,
-      q: canPip ? 1 : 0, i: pip ? 1 : 0, n: item
+      q: pipEntry(el) ? 1 : 0, i: pip ? 1 : 0, n: item
     };
     var state = [title, artist, duration === null ? null : Math.round(duration), media.r,
         media.s, media.w, media.e, media.q, media.i, item];
@@ -209,14 +216,12 @@ pub(super) const MEDIA_ACTION_JS: &str = r#"(async (action, value) => {
       if (standardPip(el))
         await doc.exitPictureInPicture();
       else if (el.webkitPresentationMode === 'picture-in-picture') el.webkitSetPresentationMode('inline');
-      else if (el.disablePictureInPicture || !(el.videoWidth > 0)) return false;
-      else if (doc.pictureInPictureEnabled && typeof el.requestPictureInPicture === 'function')
-        await el.requestPictureInPicture();
-      else if (typeof el.webkitSetPresentationMode === 'function' &&
-               typeof el.webkitSupportsPresentationMode === 'function' &&
-               el.webkitSupportsPresentationMode('picture-in-picture'))
-        el.webkitSetPresentationMode('picture-in-picture');
-      else return false;
+      else {
+        const entry = pipEntry(el);
+        if (entry === 'standard') await el.requestPictureInPicture();
+        else if (entry === 'webkit') el.webkitSetPresentationMode('picture-in-picture');
+        else return false;
+      }
     }
     return true;
   } catch { return false; }
