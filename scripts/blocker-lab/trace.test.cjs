@@ -16,6 +16,7 @@ function probe(host) {
     PerformanceObserver: class {
       constructor(fn) { events.resource = entries => fn({getEntries: () => entries}); }
       observe() {}
+      takeRecords() { return events.pending?.splice(0) ?? []; }
       disconnect() {}
     },
     setTimeout() {}, setInterval(fn) { events.tick = fn; }, clearInterval() {},
@@ -100,6 +101,24 @@ assert.equal(probe('www.foxnews.com.example').page.__labTrace, undefined);
   assert.equal(rows.length, 3);
   assert.deepEqual(rows[0], rows[1]);
   assert.notDeepEqual(rows[0], rows[2]);
+  assert.deepEqual(rows[0].slice(4), [1,8001]);
+  assert(!JSON.stringify(rows).includes('private'));
+}
+{
+  const {events, read} = probe('www.youtube.com');
+  events.pending = [{name: 'https://www.youtube.com/youtubei/v1/player?private',
+    startTime: 3, responseEnd: 8, initiatorType: 'fetch'}];
+  const rows = read();
+  assert.deepEqual(rows.filter(row => row[0] === 'request'), [['request',10,1,3,8,1]]);
+  assert.deepEqual(read(), rows);
+}
+{
+  const {events, read} = probe('www.foxnews.com');
+  events.pending = [{name: 'https://a.tracker.test/one?private', initiatorType: 'script'}];
+  events.pagehide[0]();
+  events.resource([{name: 'https://a.tracker.test/late', initiatorType: 'script'}]);
+  const rows = read().filter(row => row[0] === 'timing');
+  assert.equal(rows.length, 1);
   assert.deepEqual(rows[0].slice(4), [1,8001]);
   assert(!JSON.stringify(rows).includes('private'));
 }

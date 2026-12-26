@@ -21,11 +21,18 @@
   const listen = (type, fn) => window.addEventListener(type, guard(fn), true);
   const finish = () => {
     if (done) return;
+    flushResources();
     done = true;
     stop();
     resources?.disconnect();
   };
-  let resources;
+  let resources, flushResources = () => {};
+  function observeResources(consume) {
+    resources = new PerformanceObserver(list => consume(list.getEntries()));
+    resources.observe({entryTypes: ['resource']});
+    // The final read can precede delivery of the last observer callback.
+    flushResources = guard(() => consume(resources.takeRecords()));
+  }
   Object.defineProperty(window, '__labTrace', {value(final) {
     if (!done && (first || final)) guard(snapshot)();
     first = false;
@@ -42,8 +49,8 @@
   // Keep the first requests, including their start and end, as they finish.
   if (watch || msn) guard(() => {
     let remaining = 48;
-    resources = new PerformanceObserver(list => {
-      for (const r of list.getEntries().slice(0, 512)) {
+    observeResources(entries => {
+      for (const r of entries.slice(0, 512)) {
         if (!remaining || done) return;
         if (r.name.length > 32768 || !r.name.startsWith('https://')) continue;
         const {hostname, pathname: p} = new URL(r.name);
@@ -62,7 +69,6 @@
           ['fetch', 'xmlhttprequest', 'video', 'script'].indexOf(r.initiatorType) + 1);
       }
     });
-    resources.observe({entryTypes: ['resource']});
   })();
 
   if (watch) {
@@ -150,13 +156,12 @@
       record(event, h >>> 16, h & 65535, kind, source(address));
     };
     guard(() => {
-      resources = new PerformanceObserver(list => {
-        for (const r of list.getEntries().slice(0,512)) {
+      observeResources(entries => {
+        for (const r of entries.slice(0,512)) {
           if (done || rows.length >= limit) break;
           endpoint('timing', r.name, ['script','img','link','fetch','xmlhttprequest'].indexOf(r.initiatorType) + 1);
         }
       });
-      resources.observe({entryTypes: ['resource']});
     })();
     for (const type of ['load','error']) document.addEventListener?.(type, guard(e => {
       if (!e.isTrusted || done || rows.length >= limit) return;
