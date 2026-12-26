@@ -57,6 +57,11 @@ print("shutdown reason", file=sys.stderr)
             self.exercise('print("MEASURE failed")', out, err)
         self.assertIn("shutdown reason", err.getvalue())
 
+    def test_diagnostic_continuation_is_not_a_failure_marker(self):
+        out, err = StringIO(), StringIO()
+        self.exercise('print("x" * 512 + "MEASURE failed")', out, err)
+        self.assertEqual(err.getvalue(), "")
+
     def test_verbose_shutdown_can_finish_with_a_full_pipe(self):
         out, err = StringIO(), StringIO()
         self.exercise('print("x" * 2000000)', out, err)

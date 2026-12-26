@@ -120,9 +120,13 @@ def launch(parent, mode, idle, binary, log):
         watchdog = threading.Timer(180 + 120 * idle, app.kill)
         watchdog.start()
         try:
+            continuation = False
             for raw in iter(lambda: app.stdout.readline(512), b""):
                 received = time.monotonic()
-                if not raw.startswith(b"MEASURE "):
+                # A long diagnostic can span several bounded reads.
+                at_start = not continuation
+                continuation = not raw.endswith(b"\n")
+                if not at_start or not raw.startswith(b"MEASURE "):
                     log.write(raw)
                     continue
                 line = raw.rstrip()
