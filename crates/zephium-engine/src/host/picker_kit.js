@@ -185,8 +185,15 @@ const pickerKit = (() => {
       return true;
     };
     ui.target = event => {
-      flushPointer();
-      const target = ui.hovered && ui.hovered.isConnected ? ui.hovered : targetAt(event.clientX, event.clientY);
+      if (ui.frame) {
+        cancelAnimationFrame(ui.frame);
+        ui.frame = 0;
+        ui.trail = [];
+        ui.hovered = null;
+      }
+      // Only an explicit keyboard selection should survive a layout shift.
+      const target = ui.trail.length && ui.hovered?.isConnected
+        ? ui.hovered : targetAt(event.clientX, event.clientY);
       return eligible(target) ? target : null;
     };
     ui.reset = () => { ui.hovered = null; ui.trail = []; highlight(null); };

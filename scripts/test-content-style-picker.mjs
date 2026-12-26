@@ -171,6 +171,19 @@ function fixture() {
   };
 }
 
+test('a layout shift cannot leave a connected but displaced click target', () => {
+  const { kit, document, victim } = fixture();
+  const ui = kit.session(null, kit.describe, false);
+  const point = { isTrusted: true, clientX: 50, clientY: 30 };
+  ui.cover.pointermove(point);
+  document.frame();
+  const replacement = document.createElement('button');
+  document.hit = () => replacement;
+  assert.ok(victim.isConnected);
+  assert.equal(ui.target(point), replacement);
+  ui.close();
+});
+
 test('a click or arrow key before the next frame uses the latest pointer target', () => {
   const { kit, document, victim } = fixture();
   const other = document.createElement('aside');
