@@ -38,3 +38,17 @@ class AnswerSamples(unittest.TestCase):
                 with self.assertRaisesRegex(AssertionError, "answer fixtures"):
                     replay(engine, root)
                 engine.launch.assert_not_called()
+
+    def test_empty_snapshots_and_missing_null_samples_cannot_pass(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "sample.html").write_text("", encoding="utf-8")
+            engine = Mock()
+            engine.name = "test"
+            page = engine.launch.return_value.new_page.return_value
+            for expected in ("{}", '{"clock":null}', "[]"):
+                with self.subTest(expected=expected):
+                    page.evaluate.return_value = []
+                    (root / "sample.json").write_text(expected, encoding="utf-8")
+                    with self.assertRaisesRegex(AssertionError, "sample.html"):
+                        replay(engine, root)

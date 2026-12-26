@@ -46,6 +46,10 @@ def replay(engine, fixtures=FIXTURES):
             try:
                 expected = json.loads(fixture.with_suffix(".json").read_text(encoding="utf-8"),
                                       object_pairs_hook=unique_samples)
+                if not isinstance(expected, dict) or not expected:
+                    raise ValueError("expected a nonempty map of answer samples")
+                if not all(isinstance(value, str) for value in expected.values()):
+                    raise ValueError("expected a string for each answer sample")
                 actual = unique_samples(page.evaluate(PROJECT, fixture.read_text(encoding="utf-8")))
             except ValueError as error:
                 raise AssertionError(f"{engine.name} {fixture.name}: {error}") from error
