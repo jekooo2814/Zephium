@@ -52,3 +52,18 @@ class AnswerSamples(unittest.TestCase):
                     (root / "sample.json").write_text(expected, encoding="utf-8")
                     with self.assertRaisesRegex(AssertionError, "sample.html"):
                         replay(engine, root)
+
+    def test_blank_sample_ids_report_the_missing_id(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "sample.html").write_text("", encoding="utf-8")
+            (root / "sample.json").write_text('{"clock":"ok"}', encoding="utf-8")
+            engine = Mock()
+            engine.name = "test"
+            page = engine.launch.return_value.new_page.return_value
+            for name in ("", "  "):
+                page.evaluate.return_value = [["clock", "ok"], [name, "ignored"]]
+                with self.subTest(name=name), self.assertRaisesRegex(
+                    AssertionError, "sample.html: missing answer sample id"
+                ):
+                    replay(engine, root)

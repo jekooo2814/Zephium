@@ -10,7 +10,7 @@ SCRIPTS = "\n".join((HOST / name).read_text(encoding="utf-8")
 PROJECT = """
 html => {
   const page = new DOMParser().parseFromString(html, "text/html");
-  return [...page.querySelectorAll("template[id]")].map(sample => {
+  return [...page.querySelectorAll("template")].map(sample => {
     const document = new DOMParser().parseFromString(
       '<div id="search">' + sample.innerHTML + '</div>', 'text/html');
     const apply = Reflect.apply;
@@ -24,6 +24,8 @@ html => {
 def unique_samples(pairs):
     samples = {}
     for name, value in pairs:
+        if not name.strip():
+            raise ValueError("missing answer sample id")
         if name in samples:
             raise ValueError(f"duplicate answer sample: {name}")
         samples[name] = value
