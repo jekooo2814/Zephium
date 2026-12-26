@@ -45,7 +45,7 @@
   }
   function plain(button) {
     const text = clean(button.innerText || button.value || button.textContent || '');
-    if (!labels.has(text) || button.disabled) return null;
+    if (!labels.has(text) || button.disabled || button.matches(':disabled')) return null;
     // A link that leads somewhere is not an answer to the notice.
     const href = button.tagName === 'A' ? button.getAttribute('href') : null;
     if (href && !href.startsWith('#') && !href.startsWith('javascript:')) return null;
