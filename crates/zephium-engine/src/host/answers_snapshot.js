@@ -211,9 +211,10 @@ function answerSnapshot(find, listed, sized) {
     const amount = sentence && apply(test, /^([0-9][0-9.,\s]*?)\s+(.+?)\s*(?:=|equals|équivaut à|vaut)$/i, [sentence]);
     add({
       kind: "currency",
-      from: read(currency, "[data-attrid=from_amount]", 64) ||
+      from: field(oneVisible(currency, "[data-attrid=from_amount]"), 64) ||
         (named ? (amount && amount[2] === firstText ? amount[1] : undefined) : firstText),
-      from_unit: read(currency, "[data-attrid=from_unit]", 96) || (named ? firstText : read(currency, ".MWvIVe", 96)),
+      from_unit: field(oneVisible(currency, "[data-attrid=from_unit]"), 96) ||
+        (named ? firstText : field(oneVisible(currency, ".MWvIVe:not([role]):not(.DFlfde ~ .MWvIVe):not([data-attrid=to_unit])"), 96)),
       to: field(oneVisible(currency, ".DFlfde.SwHCTb,[data-attrid=to_amount]"), 64),
       to_unit: field(oneVisible(currency, ".MWvIVe[role],.DFlfde ~ .MWvIVe,.SwHCTb + span:not(.DFlfde):not([data-attrid=to_amount]),[data-attrid=to_unit]"), 96),
     });
