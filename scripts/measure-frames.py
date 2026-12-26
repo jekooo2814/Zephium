@@ -36,10 +36,21 @@ with temporary_profile("zephium-frames-") as folder, (folder / "err").open("wb")
                 print(response); print(f"{scene}: {rss():.0f} MiB resident")
                 for n in range(3):
                     for how in ("pan", "zoom"): print(f"{scene} {n+1}", ask(how))
-            app.stdin.write(b"quit\n"); app.stdin.flush(); app.wait(timeout=30)
+            app.stdin.write(b"quit\n"); app.stdin.flush()
+            dog.cancel()
+            dog = threading.Timer(30, app.kill)
+            dog.start()
+            clean = failed = False
+            for raw in app.stdout:
+                line = raw.strip()
+                clean |= line == b"MEASURE clean"
+                failed |= line == b"MEASURE failed"
+            app.wait()
             print("exit", app.returncode)
             if app.returncode:
                 raise RuntimeError(f"Frame measurement failed (exit {app.returncode})")
+            if failed or not clean:
+                raise RuntimeError("Frame measurement shutdown was not clean")
         finally:
             if app.poll() is None:
                 app.stdin.close()

@@ -20,6 +20,8 @@ if os.getenv("ZEPHIUM_MEASURE_PAIR") == "warm":
 print("MEASURE ready", flush=True)
 for line in sys.stdin:
     if line.strip() == "quit":
+        if sys.argv[3] != "silent":
+            print("MEASURE failed" if sys.argv[3] == "late" else "MEASURE clean", flush=True)
         sys.exit(int(sys.argv[1]))
     if line.strip() == "pan" and sys.argv[3] == "panel":
         print("MEASURE panel 12", flush=True)
@@ -57,6 +59,11 @@ for line in sys.stdin:
         self.exercise(0)
         with self.assertRaisesRegex(RuntimeError, "exit 7"):
             self.exercise(7)
+
+    def test_zero_exit_requires_a_clean_shutdown(self):
+        for marker in ("silent", "late"):
+            with self.subTest(marker=marker), self.assertRaisesRegex(RuntimeError, "shutdown"):
+                self.exercise(0, marker=marker)
 
     def test_pair_requires_two_presented_pages(self):
         for count in ("0", "1", "20"):
