@@ -27,6 +27,18 @@ class SaveReport(unittest.TestCase):
         self.assertIn(["note", "slowest", "23.000", "20.000", "1.000", "1.000", "1.000"], rows)
         self.assertIn("40 notes at once took 315.125 ms", out.getvalue())
 
+    def test_invalid_nanoseconds_fail_before_printing_a_partial_report(self):
+        for value in ("1_000", "9" * 400):
+            for index, line in ((0, f"MEASURE save note {value} {value} 0 0 0"),
+                                (-1, f"MEASURE saves 40 {value}")):
+                rows = self.lines.copy()
+                rows[index] = line
+                out = StringIO()
+                with self.subTest(index=index, value=value), redirect_stdout(out):
+                    with self.assertRaises(ValueError):
+                        report("\n".join(rows))
+                    self.assertEqual(out.getvalue(), "")
+
     def test_missing_extra_failed_and_inconsistent_receipts_fail_the_run(self):
         for rows in (self.lines[1:], self.lines[:-1], self.lines + [self.lines[0]],
                      self.lines + ["MEASURE failed"], self.lines + [self.lines[-1]],

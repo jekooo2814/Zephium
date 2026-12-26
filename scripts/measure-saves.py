@@ -8,19 +8,26 @@ import subprocess
 from measure_support import temporary_profile
 
 
+def nanoseconds(value):
+    # The shell prints unsigned decimal Duration::as_nanos() values.
+    if len(value) > 39 or not value.isascii() or not value.isdecimal():
+        raise ValueError("invalid nanoseconds")
+    return int(value)
+
+
 def report(output):
     samples = {"note": [], "move": [], "tick": []}
     burst = None
     for line in output.splitlines():
         match line.split():
             case ["MEASURE", "save", kind, *values]:
-                row = tuple(map(int, values))
+                row = tuple(map(nanoseconds, values))
                 if (kind not in samples or len(row) != 5 or min(row) < 0
                         or row[0] != sum(row[1:]) or len(samples[kind]) >= 20):
                     raise ValueError("invalid save timing")
                 samples[kind].append(row)
             case ["MEASURE", "saves", "40", elapsed] if burst is None:
-                burst = int(elapsed)
+                burst = nanoseconds(elapsed)
             case ["MEASURE", "failed" | "unknown" | "save" | "saves", *_]:
                 raise ValueError("save measurement failed")
     if burst is None or burst <= 0 or any(len(rows) != 20 for rows in samples.values()):
