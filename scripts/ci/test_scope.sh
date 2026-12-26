@@ -37,3 +37,8 @@ expect true false true scripts/perf-report.py
 for file in check_quit check_windows quit_windows test_check_app test_check_windows; do
   expect true true true "scripts/${file}.py"
 done
+
+# Measurement harness changes must run their console-process regressions.
+for file in measure-saves measure_support test_measure_saves test_perf_report; do
+  expect true true true "scripts/${file}.py"
+done
