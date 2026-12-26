@@ -43,7 +43,7 @@
     }
     if (!showing && !v.seeking && video.content !== null) {
       video.seconds = Math.floor(v.currentTime);
-      if (v.duration > 480 && v.currentTime >= 6 && v.currentTime < 30 && !video.seek) {
+      if (Number.isFinite(v.duration) && v.duration > 480 && v.currentTime >= 6 && v.currentTime < 30 && !video.seek) {
         video.seek = 1;
         seekTo = Math.floor(v.duration / 2);
         v.currentTime = seekTo;

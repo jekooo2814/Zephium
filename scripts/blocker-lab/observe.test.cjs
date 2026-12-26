@@ -25,6 +25,22 @@ function probe(host, resources = []) {
 }
 
 {
+  const {page, events, read} = probe('www.youtube.com');
+  let frame;
+  const video = {requestVideoFrameCallback: fn => frame = fn, duration: Infinity, currentTime: 8};
+  page.document.querySelector = () => ({querySelector: () => video, classList: {contains: () => false}});
+  events.tick();
+  frame(200, {mediaTime: 8});
+  events.tick();
+  assert.equal(video.currentTime, 8);
+  assert.equal(read().seek, 0);
+  video.duration = 900;
+  events.tick();
+  assert.equal(video.currentTime, 450);
+  assert.equal(read().seek, 1);
+}
+
+{
   const url = 'https://ad.doubleclick.net/a';
   const {page, events, read} = probe('www.bbc.com', [
     {responseEnd: 300, name: url, responseStatus: 403, transferSize: 100},
