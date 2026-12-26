@@ -70,7 +70,7 @@ function fixture() {
     getBoundingClientRect() {
       return { left: 10, top: 10, right: 110, bottom: 60, width: 100, height: 50 };
     }
-    addEventListener() {}
+    addEventListener(kind, listener) { this[kind] = listener; }
     querySelectorAll() {
       return [];
     }
@@ -95,8 +95,8 @@ function fixture() {
     createElement(tag) {
       return new HTMLElement(tag);
     }
-    elementFromPoint() {
-      return victim;
+    elementFromPoint(x) {
+      return this.hit?.(x) ?? victim;
     }
     querySelectorAll(selector) {
       return selector === '[id="victim"]' ? [victim] : [];
@@ -152,15 +152,16 @@ function fixture() {
     setTimeout,
     clearTimeout,
     AbortController,
-    requestAnimationFrame: () => 1,
-    cancelAnimationFrame() {},
+    innerWidth: 800, innerHeight: 600,
+    requestAnimationFrame(callback) { document.frame = callback; return 1; },
+    cancelAnimationFrame() { document.frame = null; },
     getComputedStyle: () => ({ display: 'block' }),
     addEventListener: (kind, listener) => listeners.set(kind, listener),
     console,
   };
   context.globalThis = context;
   runInNewContext(`${source('picker_kit.js')}\n${source('content_style.js')}`, context);
-  return { api: context.__zephium_content_style_v1__, victim, listeners, document, idle,
+  return { kit: runInNewContext('pickerKit', context), api: context.__zephium_content_style_v1__, victim, listeners, document, idle,
     mutate: record => mutate?.([record]),
     flush() {
       const jobs = [...idle.keys()];
@@ -169,6 +170,28 @@ function fixture() {
     },
   };
 }
+
+test('a click or arrow key before the next frame uses the latest pointer target', () => {
+  const { kit, document, victim } = fixture();
+  const other = document.createElement('aside');
+  other.parentElement = document.createElement('section');
+  document.hit = x => x < 100 ? victim : other;
+  const ui = kit.session(null, kit.describe, false);
+  const move = clientX => ui.cover.pointermove({ isTrusted: true, clientX, clientY: 20 });
+  move(20);
+  document.frame();
+  move(150);
+  assert.equal(ui.target({ clientX: 150, clientY: 20 }), other);
+  move(20);
+  document.frame();
+  move(150);
+  assert.equal(ui.key({ key: 'ArrowUp' }), true);
+  document.frame?.();
+  assert.equal(ui.target({ clientX: 150, clientY: 20 }), other.parentElement);
+  assert.equal(ui.key({ key: 'ArrowDown' }), true);
+  assert.equal(ui.target({ clientX: 150, clientY: 20 }), other);
+  ui.close();
+});
 
 test('ending a picking session restores an element hidden only for it', () => {
   const { api, victim, listeners } = fixture();

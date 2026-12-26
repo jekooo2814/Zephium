@@ -151,23 +151,28 @@ const pickerKit = (() => {
       chip.style.left = `${Math.max(4, Math.min(rect.left, innerWidth - chip.offsetWidth - 4))}px`;
       chip.style.top = `${above >= 4 ? above : Math.min(rect.bottom + 4, innerHeight - 24)}px`;
     }
+    function updateHover() {
+      ui.frame = 0;
+      if (!cover.isConnected) return;
+      ui.hovered = targetAt(...ui.point);
+      ui.trail = [];
+      highlight(ui.hovered);
+      if (ui.moved) ui.moved();
+    }
+    function flushPointer() {
+      if (!ui.frame) return;
+      cancelAnimationFrame(ui.frame);
+      updateHover();
+    }
     cover.addEventListener("pointermove", event => {
       if (!event.isTrusted) return;
       ui.point = [event.clientX, event.clientY];
-      if (ui.frame) return;
-      ui.frame = requestAnimationFrame(() => {
-        ui.frame = 0;
-        if (!cover.isConnected) return;
-        ui.hovered = targetAt(...ui.point);
-        ui.trail = [];
-        highlight(ui.hovered);
-        if (ui.moved) ui.moved();
-      });
+      if (!ui.frame) ui.frame = requestAnimationFrame(updateHover);
     }, { signal: abort.signal, passive: true });
     // Arrow up widens to the parent, arrow down narrows back.
     ui.key = event => {
-      // A key can come before the frame that follows the pointer.
-      if (!ui.hovered && ui.point && !ui.trail.length) ui.hovered = targetAt(...ui.point);
+      if (event.key !== "ArrowUp" && event.key !== "ArrowDown") return false;
+      flushPointer();
       const hovered = ui.hovered;
       const parent = frame ? frame.parent(hovered) : hovered?.parentElement;
       if (event.key === "ArrowUp" && eligible(parent)) {
@@ -180,6 +185,7 @@ const pickerKit = (() => {
       return true;
     };
     ui.target = event => {
+      flushPointer();
       const target = ui.hovered && ui.hovered.isConnected ? ui.hovered : targetAt(event.clientX, event.clientY);
       return eligible(target) ? target : null;
     };
