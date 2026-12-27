@@ -60,6 +60,25 @@ function probe(host, resources = []) {
   assert.equal(row.content, 600);
 }
 
+for (const removed of [false, true]) {
+  const {page, events, read} = probe('www.youtube.com');
+  const callbacks = [];
+  const video = {requestVideoFrameCallback: fn => callbacks.push(fn), duration: 50, currentTime: 1};
+  let current = video;
+  page.document.querySelector = () => ({querySelector: () => current, classList: {contains: () => false}});
+  events.tick();
+  current = removed ? null : {...video};
+  events.tick();
+  current = video;
+  events.tick();
+  callbacks[0](100, {mediaTime: 1});
+  assert.equal(read().motion, null);
+  events.tick();
+  assert.equal(callbacks.length, removed ? 2 : 3);
+  callbacks.at(-1)(300, {mediaTime: 1});
+  assert.equal(read().content, 300);
+}
+
 {
   const {page, read} = probe('www.youtube.com');
   let shown = 0;

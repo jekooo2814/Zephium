@@ -13,10 +13,11 @@
 
   const watch = location.hostname === 'www.youtube.com' && location.pathname === '/watch';
   const video = {pre: 0, mid: 0, motion: null, content: null, seek: 0, resumed: 0, seconds: 0};
-  let ad = false, counted = false, previous = null, seekTo = null, framePending = false;
+  let ad = false, counted = false, previous = null, seekTo = null, framePending = null;
   function sample() {
     const player = document.querySelector('#movie_player');
     const v = player?.querySelector('video');
+    if (previous !== v) { previous = v; framePending = null; }
     if (!v) return;
     const showing = player.classList.contains('ad-showing') || player.classList.contains('ad-interrupting');
     if (!showing) counted = false;
@@ -24,12 +25,12 @@
     v.muted = true;
     if (v.paused && !v.ended && !document.querySelector('ytd-consent-bump-v2-lightbox'))
       v.play().catch(() => {});
-    if (previous !== v) { previous = v; framePending = false; }
     if (v.requestVideoFrameCallback && !framePending) {
-      framePending = true;
+      const request = {};
+      framePending = request;
       v.requestVideoFrameCallback((now, frame) => {
-        if (previous !== v) return;
-        framePending = false;
+        if (framePending !== request) return;
+        framePending = null;
         if (frame.mediaTime <= 0 || v.paused || v.seeking) return;
         video.motion ??= Math.round(now);
         if (ad || player.classList.contains('ad-showing')) {
