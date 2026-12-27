@@ -33,6 +33,27 @@ const grant = Notice.requestPermission();
 assert.deepEqual(sent, [["ask"]]);
 env.__zephiumNoticeResult(0,"granted");
 assert.equal(await grant,"granted");
+
+// Replacing the active notification is internal, even for a subclass.
+{
+    const {env, sent} = documentWith(true);
+    env.__zephiumNoticeResult(0, "granted");
+    class CustomNotice extends env.Notification {
+        close() { this.called = true; }
+    }
+    const first = new CustomNotice("First");
+    let closed = 0;
+    first.onclose = () => closed++;
+    await Promise.resolve();
+    const second = new env.Notification("Second");
+    await Promise.resolve();
+    assert.deepEqual(sent, [["show", 1, "First", ""], ["close", 1], ["show", 2, "Second", ""]]);
+    assert.equal(closed, 1);
+    assert.equal(first.called, undefined);
+    second.close();
+    assert.deepEqual(sent.at(-1), ["close", 2]);
+}
+
 const burst = Array.from({length:100}, (_,i) => new Notice("Page " + i,
     {body:"<a>plain</a>", icon:"https://elsewhere.test/unused"}));
 await Promise.resolve();

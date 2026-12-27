@@ -47,7 +47,7 @@
                 body: {value: String(options?.body ?? "").slice(0,720).toWellFormed()}
             });
             this.data = options?.data;
-            if (current) current.close();
+            if (current) closeNotice(current);
             current = this;
             next++;
             if (!queued) {
@@ -62,10 +62,13 @@
             }
         }
         close() {
-            if (this !== current) return;
-            if (next === posted) send("close", next);
-            finish(this);
+            closeNotice(this);
         }
+    }
+    function closeNotice(object) {
+        if (object !== current) return;
+        if (next === posted) send("close", next);
+        finish(object);
     }
     function decide(value) {
         permission = value;
