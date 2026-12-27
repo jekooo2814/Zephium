@@ -162,6 +162,8 @@ jobs:
           scripts/test-page-notifications.mjs
           crates/zephium-webext-macos/tests/compat.test.mjs
           crates/zephium-webext/src/windows/*.test.mjs
+          crates/zephium-workflows/tests/pages.test.mjs
+          scripts/qualification/macos-popup-recovery.test.mjs
       # The boundary checks also run if an earlier script failed.
       - run: cargo build --locked -p xtask
         if: ${{ !cancelled() }}
