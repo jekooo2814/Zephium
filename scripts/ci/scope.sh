@@ -25,6 +25,7 @@ while IFS= read -r path; do
       workflows=true
       ;;
     .github/* | scripts/ci/* | scripts/release/* | packaging/* | \
+      scripts/qualification/file_workflows.py | scripts/test-answers-snapshot.py | \
       scripts/measure-frames.py | scripts/measure-saves.py | scripts/measure_support.py | scripts/test_*.py | \
       scripts/check_*.py | scripts/quit_windows.py)
       rust=true

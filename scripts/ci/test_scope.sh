@@ -42,3 +42,7 @@ done
 for file in measure-frames measure-saves measure_support test_measure_frames test_measure_saves test_perf_report; do
   expect true true true "scripts/${file}.py"
 done
+
+# Fixture helpers imported by the Python regression suites.
+expect true true true scripts/qualification/file_workflows.py
+expect true true true scripts/test-answers-snapshot.py
