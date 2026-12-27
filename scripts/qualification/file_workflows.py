@@ -101,7 +101,9 @@ class FixtureHandler(BaseHTTPRequestHandler):
             self.send_attachment("zephium-authenticated.txt", b"Cookie-authenticated fixture\n")
             return
         if self.path == base + "/resumable":
-            value = self.headers.get("Range", "")
+            etag = '"zephium-resume-v1"'
+            requested = self.headers.get("Range", "")
+            value = requested if self.headers.get("If-Range", etag) == etag else ""
             start = 0
             if value:
                 if not value.startswith("bytes=") or not value.endswith("-") or not value[6:-1].isdigit():
@@ -112,13 +114,13 @@ class FixtureHandler(BaseHTTPRequestHandler):
                     self.send_body(416, "text/plain", b"Invalid fixture range")
                     return
             with self.server.resume_lock:
-                interrupt = not value and not self.server.resume_interrupted
+                interrupt = not requested and not self.server.resume_interrupted
                 self.server.resume_interrupted = True
             self.send_response(206 if value else 200)
             self.send_header("Content-Type", "application/octet-stream")
             self.send_header("Content-Disposition", 'attachment; filename="zephium-resumable.bin"')
             self.send_header("Accept-Ranges", "bytes")
-            self.send_header("ETag", '"zephium-resume-v1"')
+            self.send_header("ETag", etag)
             self.send_header("Content-Length", str(len(RESUME_BYTES) - start))
             self.send_header("Connection", "close")
             if value:
