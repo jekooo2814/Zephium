@@ -26,6 +26,9 @@ expect true true true .github/workflows/ci.yml
 expect true true true scripts/ci/scope.sh
 expect true true true packaging/release.json
 expect true true false crates/zephium-agentic/assets/semantic-runtime-v1.js
+# Both Node jobs use the pinned runtime. The frontend suite also reads the engine bootstrap.
+expect true true false .node-version
+expect true true false crates/zephium-engine/src/host/scripts.rs
 
 # Release policy and its regressions must reach the workflows job.
 expect true true true scripts/release/check_tag_ref.sh scripts/release/test_tag_ref.py

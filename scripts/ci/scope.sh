@@ -9,10 +9,10 @@ while IFS= read -r path; do
   [[ -z "${path}" ]] && continue
   case "${path}" in
     docs/* | .github/*.md | .coderabbit.yaml | .github/ISSUE_TEMPLATE/* | CODEOWNERS | LICENSE*) ;;
-    package.json | pnpm-lock.yaml | .node-version | scripts/test-semantic-cdp-action.mjs | scripts/compact-semantic-runtime.mjs)
+    package.json | pnpm-lock.yaml | scripts/test-semantic-cdp-action.mjs | scripts/compact-semantic-runtime.mjs)
       frontend=true
       ;;
-    crates/zephium-agentic/*)
+    .node-version | crates/zephium-agentic/* | crates/zephium-engine/src/host/scripts.rs)
       rust=true
       frontend=true
       ;;
