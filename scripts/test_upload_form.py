@@ -14,3 +14,13 @@ class UploadForm(unittest.TestCase):
             verify_upload(form, body)
         with self.assertRaises(ValueError):
             verify_upload("multipart/mixed; boundary=sample", complete)
+
+    def test_unselected_controls_must_not_hide_extra_file_bytes(self):
+        form = "multipart/form-data; boundary=sample"
+        first = (b'--sample\r\nContent-Disposition: form-data; name="single"; filename="sample.txt"\r\n\r\n'
+                 + FILES["zephium-upload.txt"] + b"\r\n")
+        empty = b'--sample\r\nContent-Disposition: form-data; name="folder"; filename=""\r\n\r\n'
+        end = b"\r\n--sample--\r\n"
+        self.assertTrue(verify_upload(form, first + empty + end)["ok"])
+        with self.assertRaises(ValueError):
+            verify_upload(form, first + empty + b"unexpected" + end)

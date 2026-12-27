@@ -40,9 +40,14 @@ def verify_upload(content_type, body):
     for part in message.iter_parts():
         if part.is_multipart() or part.defects:
             raise ValueError("Invalid form part")
-        if not part.get_filename():
+        filename = part.get_filename()
+        if filename is None:
             continue
         data = part.get_payload(decode=True)
+        if not filename:
+            if data:
+                raise ValueError("Unexpected bytes in an empty file control")
+            continue
         digest = hashlib.sha256(data).hexdigest()
         received.append({"bytes": len(data), "sha256": digest,
                          "matches_fixture": expected.get(digest) == len(data)})
