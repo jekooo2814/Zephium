@@ -11,6 +11,7 @@ import base64
 import gzip
 import hashlib
 import json
+import re
 import secrets
 import threading
 import time
@@ -52,10 +53,12 @@ class FixtureHandler(BaseHTTPRequestHandler):
     def log_message(self, *_):
         pass  # Do not log request paths, filenames or received contents.
 
-    def send_body(self, status, content_type, body):
+    def send_body(self, status, content_type, body, *, content_range=None):
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
+        if content_range is not None:
+            self.send_header("Content-Range", content_range)
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         if content_type.startswith("text/html"):
@@ -106,13 +109,12 @@ class FixtureHandler(BaseHTTPRequestHandler):
             value = requested if self.headers.get("If-Range", etag) == etag else ""
             start = 0
             if value:
-                if not value.startswith("bytes=") or not value.endswith("-") or not value[6:-1].isdigit():
-                    self.send_body(416, "text/plain", b"Invalid fixture range")
+                match = re.fullmatch(r"bytes=0*([0-9]{1,20})-", value, re.IGNORECASE)
+                if not match or int(match[1]) >= len(RESUME_BYTES):
+                    self.send_body(416, "text/plain", b"Invalid fixture range",
+                                   content_range=f"bytes */{len(RESUME_BYTES)}")
                     return
-                start = int(value[6:-1])
-                if start >= len(RESUME_BYTES):
-                    self.send_body(416, "text/plain", b"Invalid fixture range")
-                    return
+                start = int(match[1])
             with self.server.resume_lock:
                 interrupt = not requested and not self.server.resume_interrupted
                 self.server.resume_interrupted = True

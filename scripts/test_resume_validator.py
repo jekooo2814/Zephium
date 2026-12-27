@@ -1,3 +1,4 @@
+from contextlib import closing
 from http.client import HTTPConnection
 from http.server import ThreadingHTTPServer
 import threading
@@ -15,18 +16,20 @@ class ResumeValidator(unittest.TestCase):
             worker = threading.Thread(target=server.serve_forever, args=(0.01,))
             worker.start()
             try:
+                with closing(HTTPConnection(*server.server_address, timeout=5)) as conn:
+                    conn.request("GET", "/sample/resumable", headers={"Range": f"bytes={len(RESUME_BYTES)}-"})
+                    with conn.getresponse() as response:
+                        self.assertEqual(response.status, 416)
+                        self.assertEqual(response.getheader("Content-Range"), f"bytes */{len(RESUME_BYTES)}")
                 for tag, status in [('"older"', 200), ('"zephium-resume-v1"', 206), (None, 206)]:
                     headers = {"Range": "bytes=65536-"}
                     if tag:
                         headers["If-Range"] = tag
-                    conn = HTTPConnection(*server.server_address, timeout=5)
-                    try:
+                    with closing(HTTPConnection(*server.server_address, timeout=5)) as conn:
                         conn.request("GET", "/sample/resumable", headers=headers)
                         with conn.getresponse() as response:
                             self.assertEqual(response.status, status)
                             self.assertEqual(response.read(), RESUME_BYTES[65536:] if status == 206 else RESUME_BYTES)
-                    finally:
-                        conn.close()
             finally:
                 server.shutdown()
                 worker.join()
