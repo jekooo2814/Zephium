@@ -215,16 +215,31 @@ document.querySelector('#data').onclick = () => {
   link.href='data:text/plain;charset=utf-8,'+encodeURIComponent('Zephium data URL fixture\n'.repeat(1024));
   link.download='zephium-data.txt';link.click();
 };
+const initialTitle = document.title;
+let uploadId = 0;
 async function send(data) {
+  const id = ++uploadId;
+  document.title = initialTitle;
+  result.textContent = 'Uploading…';
   try {
     const response = await fetch('__BASE__/upload', {method:'POST',body:data});
     const report = await response.json();
+    if (id !== uploadId) return;
     result.textContent = JSON.stringify(report,null,2);
     document.title = report.ok ? 'PASS: exact fixture bytes received' : 'FAIL: upload mismatch';
-  } catch(error) { result.textContent = String(error); }
+  } catch(error) {
+    if (id !== uploadId) return;
+    document.title = 'FAIL: upload error';
+    result.textContent = String(error);
+  }
 }
 form.addEventListener('submit', event => {event.preventDefault();send(new FormData(form));});
-document.querySelector('#reset').onclick = () => {form.reset();result.textContent='No upload yet';};
+document.querySelector('#reset').onclick = () => {
+  uploadId++;
+  HTMLFormElement.prototype.reset.call(form);
+  document.title = initialTitle;
+  result.textContent = 'No upload yet';
+};
 document.querySelector('#navigate').onclick = () => setTimeout(() => location.href='__BASE__/away',4000);
 document.querySelector('#untrusted').onclick = () => setTimeout(() => document.querySelector('#single').click(),6000);
 const drop = document.querySelector('#drop');
