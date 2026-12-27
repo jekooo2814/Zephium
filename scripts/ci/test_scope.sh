@@ -39,7 +39,7 @@ for file in check_native check_outside check_quit check_windows quit_windows tes
 done
 
 # Measurement harness changes must run their console-process regressions.
-for file in measure-frames measure-saves measure_support test_measure_frames test_measure_saves test_perf_report; do
+for file in measure-engine measure-frames measure-saves measure_support test_measure_engine test_measure_frames test_measure_saves test_perf_report; do
   expect true true true "scripts/${file}.py"
 done
 
