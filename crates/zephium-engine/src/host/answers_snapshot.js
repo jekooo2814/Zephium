@@ -39,7 +39,7 @@ function answerSnapshot(find, listed, sized) {
     return result;
   };
   const search = find("#search, #rso, main");
-  const oneVisible = (root, selector) => {
+  const visibleMatch = (root, selector, unique) => {
     if (!root) return;
     const nodes = apply(many, root, [selector]);
     let only;
@@ -47,10 +47,13 @@ function answerSnapshot(find, listed, sized) {
       const node = apply(item, nodes, [i]);
       if (!node) return only;
       if (!visible(node)) continue;
+      if (!unique) return node;
       if (only) return;
       only = node;
     }
   };
+  const oneVisible = (root, selector) => visibleMatch(root, selector, true);
+  const firstVisible = (root, selector) => visibleMatch(root, selector, false);
   const weather = find("#wob_wc");
   if (visible(weather)) {
     const primary = select(weather, "#wob_tm");
@@ -274,7 +277,7 @@ function answerSnapshot(find, listed, sized) {
       select(page, '#rhs [data-attrid^="kc:/"],[data-attrid^="lab/fact/"],[data-attrid=description]')) panel = page;
   if (visible(panel)) {
     const name = field(oneVisible(panel, '[data-attrid=title]'), 256);
-    const offers = oneVisible(panel, "[data-attrid=organic_offers_grid]");
+    const offers = firstVisible(panel, "[data-attrid=organic_offers_grid]");
     if (visible(offers)) {
       list(offers, "a.hMk97e[href],a[href]:has([itemprop=price])", 12, (offer) => {
         const title = read(offer, ".rYkzq,[itemprop=name]", 256);
