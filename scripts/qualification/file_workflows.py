@@ -33,11 +33,13 @@ def verify_upload(content_type, body):
     message = BytesParser(policy=policy.default).parsebytes(
         b"Content-Type: " + content_type.encode("ascii") + b"\r\nMIME-Version: 1.0\r\n\r\n" + body
     )
-    if not message.is_multipart():
+    if message.get_content_type() != "multipart/form-data" or not message.is_multipart() or message.defects:
         raise ValueError("Expected multipart form data")
     expected = {hashlib.sha256(data).hexdigest(): len(data) for data in FILES.values()}
     received = []
     for part in message.iter_parts():
+        if part.is_multipart() or part.defects:
+            raise ValueError("Invalid form part")
         if not part.get_filename():
             continue
         data = part.get_payload(decode=True)
