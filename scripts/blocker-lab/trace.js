@@ -69,7 +69,8 @@
     const markers = ['lactmilli', 'oaeb', 'channel', 'yahi', 'inline'];
     const media = ['play', 'waiting', 'emptied', 'loadstart', 'loadedmetadata',
       'loadeddata', 'canplay', 'playing', 'stalled', 'error'];
-    let last, attached, timer;
+    let last, timer;
+    const attached = new WeakSet();
     const player = () => document.getElementById('movie_player');
     const sample = guard(() => {
       if (done) return;
@@ -93,8 +94,8 @@
         last = values;
       }
       if (video?.currentTime > 0.1 && !video.paused && video.readyState >= 2) clearInterval(timer);
-      if (p && attached !== p && typeof p.loadVideoById === 'function') {
-        attached = p;
+      if (p && !attached.has(p) && typeof p.loadVideoById === 'function') {
+        attached.add(p);
         p.addEventListener('onSnackbarMessage', () => { record('snackbar'); sample(); });
         const load = p.loadVideoById;
         p.loadVideoById = new Proxy(load, { apply(target, owner, args) {

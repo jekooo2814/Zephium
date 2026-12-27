@@ -65,6 +65,23 @@ assert.equal(probe('www.foxnews.com.example').page.__labTrace, undefined);
   assert(!JSON.stringify(rows).includes('private'));
 }
 {
+  const {page, events, read} = probe('www.youtube.com');
+  const signals = [];
+  const makePlayer = () => ({
+    querySelector: () => null, classList: {contains: () => false},
+    addEventListener(_, fn) { signals.push(fn); },
+    loadVideoById(id) { return id; },
+  });
+  const first = makePlayer();
+  for (const player of [first, makePlayer(), first]) {
+    page.document.getElementById = () => player;
+    events.tick();
+  }
+  assert.equal(first.loadVideoById('test'), 'test');
+  assert.equal(read().filter(r => r[0] === 'reload').length, 1);
+  assert.equal(signals.length, 2);
+}
+{
   const {page, read} = probe('www.msn.com');
   const shadowRoot = {};
   const tile = {matches: s => s.includes('.me-stripe-tile-content'), getBoundingClientRect: () => ({width: 80, height: 72})};
