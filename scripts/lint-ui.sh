@@ -12,7 +12,31 @@ import sys
 
 # Match calls, including ones split across lines, without counting examples in
 # comments, quoted text or raw strings. Keep line numbers for diagnostics.
-tokens = re.compile(r'''//[^\n]*|/\*.*?\*/|r(?P<hash>\#*)".*?"(?P=hash)|"(?:\\.|[^"\\])*"|'[{}"]' ''', re.S | re.X)
+tokens = re.compile(r'''//[^\n]*|/\*|r(?P<hash>\#*)".*?"(?P=hash)|"(?:\\.|[^"\\])*"|'[{}"]' ''', re.S | re.X)
+block_edges = re.compile(r"/\*|\*/")
+
+
+def mask_tokens(source, path):
+    parts = []
+    pos = 0
+    while match := tokens.search(source, pos):
+        parts.append(source[pos:match.start()])
+        pos = match.end()
+        if match[0] == "/*":
+            # Rust block comments nest. Quotes inside them have no special meaning.
+            depth = 1
+            for edge in block_edges.finditer(source, pos):
+                depth += 1 if edge[0] == "/*" else -1
+                if not depth:
+                    pos = edge.end()
+                    break
+            else:
+                sys.exit(f"{path}: unterminated block comment")
+        parts.append(re.sub(r"[^\n]", " ", source[match.start():pos]))
+    parts.append(source[pos:])
+    return "".join(parts)
+
+
 calls = re.compile(r"""
     \bmod\s+(?:motion|platform|macos|windows)\s*\{|[{}]
   | \bpx\s*\(\s*(?P<number>-?\s*\d[\d_]*(?:\.[\d_]*)?(?:[eE][+-]?[\d_]+)?)(?:f32|f64)?\s*,?\s*\)
@@ -27,7 +51,7 @@ files = [f for root in ("crates/zephium-shell/src/shell", "crates/zephium-ui/src
 found = defaultdict(list)
 for path in sorted(files):
     source = path.read_text(encoding="utf-8")
-    code = tokens.sub(lambda m: re.sub(r"[^\n]", " ", m[0]), source)
+    code = mask_tokens(source, path)
     skip = 0
     for m in calls.finditer(code):
         if m[0].endswith("{"):
