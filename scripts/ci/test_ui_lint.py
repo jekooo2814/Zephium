@@ -21,11 +21,24 @@ class UiLint(unittest.TestCase):
     let _ = r#"/* px(8) */"#;
     /* outer /* inner */ px(10);
        mod platform { */
-    px(12);
+    px(/* spacing */ 12);
+    hex("ff0000"); // preserve quoted arguments
+    px( // size
+        14);
 }
 ''', encoding="utf-8")
             result = subprocess.run(["sh", "scripts/lint-ui.sh"], cwd=root,
                                     capture_output=True, text=True, timeout=10)
             self.assertEqual(result.returncode, 1)
-            self.assertEqual(result.stderr.strip(),
-                             "crates/zephium-ui/src/example.rs:5: new raw value px(12)")
+            self.assertEqual(result.stderr.splitlines(), [
+                "crates/zephium-ui/src/example.rs:5: new raw value px(12)",
+                'crates/zephium-ui/src/example.rs:6: new raw value hex("ff0000")',
+                "crates/zephium-ui/src/example.rs:7: new raw value px(14)",
+            ])
+            (scripts / "lint-ui.baseline").write_text(
+                "1 crates/zephium-ui/src/example.rs px(12)\n", encoding="utf-8")
+            result = subprocess.run(["sh", "scripts/lint-ui.sh"], cwd=root,
+                                    capture_output=True, text=True, timeout=10)
+            self.assertEqual(result.returncode, 1)
+            self.assertNotIn("example.rs:5:", result.stderr)
+            self.assertIn("new raw value px(14)", result.stderr)

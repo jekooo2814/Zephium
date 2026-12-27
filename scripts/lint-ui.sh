@@ -16,12 +16,15 @@ tokens = re.compile(r'''//[^\n]*|/\*|r(?P<hash>\#*)".*?"(?P=hash)|"(?:\\.|[^"\\]
 block_edges = re.compile(r"/\*|\*/")
 
 
-def mask_tokens(source, path):
+def mask_tokens(source, path, *, comments_only=False):
     parts = []
     pos = 0
     while match := tokens.search(source, pos):
         parts.append(source[pos:match.start()])
         pos = match.end()
+        if comments_only and not match[0].startswith("/"):
+            parts.append(match[0])
+            continue
         if match[0] == "/*":
             # Rust block comments nest. Quotes inside them have no special meaning.
             depth = 1
@@ -62,7 +65,9 @@ for path in sorted(files):
         elif not skip:
             if m["number"] and Decimal(re.sub(r"[\s_]", "", m["number"])) in (0, 1):
                 continue
-            literal = re.sub(r"\s+", "", source[m.start():m.end()])
+            # Comments are not part of a baseline key, but quoted colours are.
+            raw = mask_tokens(source[m.start():m.end()], path, comments_only=True)
+            literal = re.sub(r"\s+", "", raw)
             found[path.as_posix(), literal].append(code.count("\n", 0, m.start()) + 1)
 
 # Multisets per file and literal. Removing a size cannot pay for a new one.
