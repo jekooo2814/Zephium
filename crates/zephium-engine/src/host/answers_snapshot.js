@@ -39,7 +39,7 @@ function answerSnapshot(find, listed, sized) {
     return result;
   };
   const search = find("#search, #rso, main");
-  const oneVisible = (root, selector) => {
+  const visibleMatch = (root, selector, unique) => {
     if (!root) return;
     const nodes = apply(many, root, [selector]);
     let only;
@@ -47,10 +47,13 @@ function answerSnapshot(find, listed, sized) {
       const node = apply(item, nodes, [i]);
       if (!node) return only;
       if (!visible(node)) continue;
+      if (!unique) return node;
       if (only) return;
       only = node;
     }
   };
+  const oneVisible = (root, selector) => visibleMatch(root, selector, true);
+  const firstVisible = (root, selector) => visibleMatch(root, selector, false);
   const weather = find("#wob_wc");
   if (visible(weather)) {
     const primary = select(weather, "#wob_tm");
@@ -143,10 +146,10 @@ function answerSnapshot(find, listed, sized) {
             return { at: parts[1], temperature: parts[2] };
         }),
         days: list(weather, "#wob_dp .wob_df", 10, (day) => {
-          const high = selected(oneVisible(day, ".gNCp2e,.wob_max"), ".wob_t", 12) ||
-            field(oneVisible(oneVisible(day, ".ho95cb"), ".wob_t"), 12);
-          const low = selected(oneVisible(day, ".QrNVmd,.wob_min"), ".wob_t", 12) ||
-            field(oneVisible(oneVisible(day, ".qGLnBf"), ".wob_t"), 12);
+          const high = selected(firstVisible(day, ".gNCp2e,.wob_max"), ".wob_t", 12) ||
+            field(oneVisible(firstVisible(day, ".ho95cb"), ".wob_t"), 12);
+          const low = selected(firstVisible(day, ".QrNVmd,.wob_min"), ".wob_t", 12) ||
+            field(oneVisible(firstVisible(day, ".qGLnBf"), ".wob_t"), 12);
           if (low && high) return {
             name: prop(select(day, "[aria-label]"), "aria-label", 64),
             condition: prop(select(day, "img"), "alt", 128),
