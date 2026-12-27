@@ -185,7 +185,9 @@ def run(folder, server):
         step("close", "closed")
         memory("Closed")
         print("quit", file=app.stdin, flush=True)
-        if app.wait(timeout=10) or counts()["hit"] != 1 or pair != "pair 2":
+        status = app.wait(timeout=10)
+        clicks = counts()
+        if status or clicks["hit"] != 1 or clicks["miss"] or pair != "pair 2":
             raise RuntimeError("The live pair, scaled click or shutdown did not complete")
     finally:
         if app.poll() is None:
