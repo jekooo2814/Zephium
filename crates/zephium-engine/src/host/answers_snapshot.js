@@ -143,10 +143,10 @@ function answerSnapshot(find, listed, sized) {
             return { at: parts[1], temperature: parts[2] };
         }),
         days: list(weather, "#wob_dp .wob_df", 10, (day) => {
-          const high = selected(select(day, ".gNCp2e,.wob_max"), ".wob_t", 12) ||
-            field(oneVisible(select(day, ".ho95cb"), ".wob_t"), 12);
-          const low = selected(select(day, ".QrNVmd,.wob_min"), ".wob_t", 12) ||
-            field(oneVisible(select(day, ".qGLnBf"), ".wob_t"), 12);
+          const high = selected(oneVisible(day, ".gNCp2e,.wob_max"), ".wob_t", 12) ||
+            field(oneVisible(oneVisible(day, ".ho95cb"), ".wob_t"), 12);
+          const low = selected(oneVisible(day, ".QrNVmd,.wob_min"), ".wob_t", 12) ||
+            field(oneVisible(oneVisible(day, ".qGLnBf"), ".wob_t"), 12);
           if (low && high) return {
             name: prop(select(day, "[aria-label]"), "aria-label", 64),
             condition: prop(select(day, "img"), "alt", 128),
