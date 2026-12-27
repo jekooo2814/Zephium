@@ -274,7 +274,7 @@ function answerSnapshot(find, listed, sized) {
       select(page, '#rhs [data-attrid^="kc:/"],[data-attrid^="lab/fact/"],[data-attrid=description]')) panel = page;
   if (visible(panel)) {
     const name = field(oneVisible(panel, '[data-attrid=title]'), 256);
-    const offers = select(panel, "[data-attrid=organic_offers_grid]");
+    const offers = oneVisible(panel, "[data-attrid=organic_offers_grid]");
     if (visible(offers)) {
       list(offers, "a.hMk97e[href],a[href]:has([itemprop=price])", 12, (offer) => {
         const title = read(offer, ".rYkzq,[itemprop=name]", 256);
