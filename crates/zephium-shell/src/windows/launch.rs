@@ -453,6 +453,16 @@ impl Around for Launch {
         }
     }
 
+    fn worked_out(&self, words: String, value: String) {
+        if self.private() {
+            return;
+        }
+        if let Some(core) = self.core() {
+            let ask = MemoryAsk::WorkedOut { words, value };
+            let _ = core.profile().memory.ask(ask);
+        }
+    }
+
     fn give(&self, word: String, key: String, name: String) {
         if self.private() {
             return;
@@ -494,6 +504,17 @@ impl Around for Launch {
                     let note = *note;
                     return Some(self.keep(cx, async move |over, scope| {
                         over.add_to_note(scope, note, words).await
+                    }));
+                }
+                (Doing::Write(words), What::Workspace(room)) => {
+                    let room = *room;
+                    let mind = self.mind();
+                    let there = mind.pages.rooms.iter().find(|there| there.id == room);
+                    let Some(space) = there.map(|there| there.space) else {
+                        return Some(Task::ready(false));
+                    };
+                    return Some(self.keep(cx, async move |over, _| {
+                        over.note_in(space, room, &words).await
                     }));
                 }
                 (Doing::Task(words), What::Workspace(room)) => {
@@ -545,6 +566,7 @@ impl Around for Launch {
 
 /// The launcher hears when the person's things were read again.
 fn follow(panel: &Panel, core: &CardHost, cx: &mut App) {
+    #[cfg(not(windows))]
     panel.ready(cx);
     let mut read = core.profile().memory.feed();
     let news = panel.clone();
@@ -556,11 +578,39 @@ fn follow(panel: &Panel, core: &CardHost, cx: &mut App) {
     .detach();
 }
 
+#[cfg(windows)]
+struct PendingLauncher {
+    first: gpui::AnyWindowHandle,
+    read: Box<dyn FnOnce(&mut App)>,
+}
+
+#[cfg(windows)]
+impl gpui::Global for PendingLauncher {}
+
 impl Desktop {
-    pub(super) fn install_launcher(&self, core: &CardHost, cx: &mut App) {
+    pub(super) fn install_launcher(
+        &self,
+        core: &CardHost,
+        first: gpui::AnyWindowHandle,
+        keys: bool,
+        cx: &mut App,
+    ) {
         let launch = Rc::new(Launch::new(self));
         let panel = Panel::new(launch.clone(), Computer::default());
         follow(&panel, core, cx);
+        #[cfg(windows)]
+        {
+            let warm = panel.clone();
+            cx.set_global(PendingLauncher {
+                first,
+                read: Box::new(move |cx| warm.ready(cx)),
+            });
+        }
+        #[cfg(not(windows))]
+        let _ = first;
+        if !keys {
+            return;
+        }
         // Keep the origin immutable through asynchronous clipboard actions and
         // a second shortcut that switches the already open panel to history.
         let private = RefCell::new(None::<Panel>);
@@ -603,6 +653,21 @@ impl Desktop {
         });
     }
 
+    /// Only the first window can consume this, and only once. Frame callbacks
+    /// run before draw, so the second follows the frame requested by ready.
+    #[cfg(windows)]
+    pub(crate) fn launcher_after_ready(window: &gpui::Window, cx: &mut App) {
+        if cx
+            .try_global::<PendingLauncher>()
+            .is_some_and(|p| p.first == window.window_handle())
+        {
+            let pending = cx.remove_global::<PendingLauncher>();
+            window.on_next_frame(move |w, _| {
+                w.on_next_frame(move |_, cx| (pending.read)(cx));
+            });
+        }
+    }
+
     /// Does it in this window, and brings the window if that is where the
     /// person goes.
     pub(super) fn launched(&self, link: &Link, deed: Deed, cx: &mut App) -> Option<Task<bool>> {
@@ -634,6 +699,46 @@ impl Desktop {
             }
         });
     }
+}
+
+#[cfg(all(test, windows))]
+#[gpui::test]
+fn only_the_first_protected_frame_starts_the_launcher(cx: &mut gpui::TestAppContext) {
+    let window = |cx: &mut gpui::TestAppContext| {
+        cx.open_window(gpui::size(gpui::px(800.), gpui::px(600.)), |_, _| {
+            gpui::EmptyView
+        })
+    };
+    let first = window(cx);
+    let other = window(cx);
+    let reads = Rc::new(Cell::new(0));
+    let count = reads.clone();
+    cx.update(|cx| {
+        cx.set_global(PendingLauncher {
+            first: first.into(),
+            read: Box::new(move |_| count.set(count.get() + 1)),
+        })
+    });
+    other
+        .update(cx, |_, w, cx| {
+            Desktop::launcher_after_ready(w, cx);
+            w.simulate_next_frame(cx);
+            w.simulate_next_frame(cx);
+        })
+        .unwrap();
+    first
+        .update(cx, |_, w, cx| {
+            w.simulate_next_frame(cx);
+            w.simulate_next_frame(cx);
+            assert_eq!(reads.get(), 0);
+            Desktop::launcher_after_ready(w, cx);
+            Desktop::launcher_after_ready(w, cx);
+            w.simulate_next_frame(cx);
+            assert_eq!(reads.get(), 0);
+            w.simulate_next_frame(cx);
+            assert_eq!(reads.get(), 1);
+        })
+        .unwrap();
 }
 
 #[test]
