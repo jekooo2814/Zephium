@@ -862,6 +862,14 @@ pub(crate) struct EngineHost {
     // while this marker exists.
     #[cfg(target_os = "windows")]
     construction_unproven: HashSet<ProfileId>,
+    #[cfg(windows)]
+    failed_starts: HashMap<
+        ProfileId,
+        (
+            Rc<crate::platform::imp::StartingBrowser>,
+            ICoreWebView2Environment,
+        ),
+    >,
     // Unexpected or partially captured groups remain retained even though
     // their missing Environment5 proof makes erasure/shutdown fail closed.
     #[cfg(target_os = "windows")]
@@ -894,4 +902,4 @@ pub(crate) mod anonymous_session_probe;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 mod tab_preview;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
-pub use tab_preview::{ResultsFrame, ResultsRegion};
+pub use tab_preview::{PagePicture, ResultsFrame, ResultsRegion};

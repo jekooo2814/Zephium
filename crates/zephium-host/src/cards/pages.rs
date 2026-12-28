@@ -145,6 +145,91 @@ impl Resident {
     }
 }
 
+/// Shared window admission follows native receipts, never a successful
+/// decode, compile or dispatch. A retained policy needs a previous receipt.
+#[derive(Default)]
+struct RuleReceipts {
+    profile: Option<ContentPolicyGeneration>,
+    public: Option<ContentPolicyGeneration>,
+}
+
+impl RuleReceipts {
+    fn settle(
+        &mut self,
+        public: bool,
+        requested: ContentPolicyGeneration,
+        settlement: ContentRuleSettlement,
+        ready: &AtomicBool,
+    ) -> bool {
+        let applied = if public {
+            &mut self.public
+        } else {
+            &mut self.profile
+        };
+        if applied.is_some_and(|generation| generation.get() >= requested.get()) {
+            return true;
+        }
+        let ok = match settlement {
+            ContentRuleSettlement::Applied { generation } if generation == requested => {
+                *applied = Some(generation);
+                true
+            }
+            ContentRuleSettlement::Retained { generation, .. } => *applied == Some(generation),
+            _ => false,
+        };
+        ready.store(
+            ok && self.profile.is_some() && self.public.is_some(),
+            Ordering::Release,
+        );
+        ok
+    }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn all_windows_wait_for_both_native_receipts_in_either_order() {
+    use zephium_core::blocker::ContentRuleApplyFailure::NativeCompilation;
+    use ContentRuleSettlement::{Applied, Retained, Unavailable};
+    let generation = ContentPolicyGeneration::new(1).unwrap();
+    let next = ContentPolicyGeneration::new(2).unwrap();
+    for first in [true, false] {
+        for refusal in [
+            Unavailable {
+                failure: NativeCompilation,
+            },
+            Retained {
+                generation,
+                failure: NativeCompilation,
+            },
+            Applied { generation: next },
+        ] {
+            let mut rules = RuleReceipts::default();
+            let ready = Arc::new(AtomicBool::new(false));
+            assert!(rules.settle(first, generation, Applied { generation }, &ready));
+            let second_window = ready.clone();
+            assert!(!second_window.load(Ordering::Acquire));
+            assert!(!rules.settle(!first, generation, refusal, &ready));
+            assert!(!ready.load(Ordering::Acquire));
+        }
+        let mut rules = RuleReceipts::default();
+        let ready = AtomicBool::new(false);
+        for public in [first, !first] {
+            assert!(rules.settle(public, generation, Applied { generation }, &ready));
+        }
+        assert!(ready.load(Ordering::Acquire));
+        assert!(rules.settle(
+            first,
+            next,
+            Retained {
+                generation,
+                failure: NativeCompilation
+            },
+            &ready
+        ));
+        assert!(ready.load(Ordering::Acquire));
+    }
+}
+
 pub struct CardPages {
     pub(crate) prompts: Option<Box<dyn Fn(Vec<Prompt>)>>,
     downloads: Weak<crate::downloads::Library>,
@@ -157,12 +242,13 @@ pub struct CardPages {
     pub(super) visible: runs::Presentation,
     binding: Arc<runs::Window>,
     private: bool,
-    public_applied: Option<ContentPolicyGeneration>,
+    rules: RuleReceipts,
     jobs: Arc<workflows::Jobs>,
     product: Product,
     permissions: tokio::sync::watch::Receiver<crate::sites::Catalog>,
     extensions: Arc<webext::WebExtensions>,
     store: Arc<SqliteStore>,
+    media: zephium_store::MediaStore,
     pub(crate) ready: Arc<AtomicBool>,
     live: HashMap<CardId, Resident>,
     discarded: indexmap::IndexMap<CardId, (zephium_core::ids::ProfileId, ItemId)>,
@@ -170,7 +256,6 @@ pub struct CardPages {
     named: HashMap<CardId, ItemId>,
     serial: u64,
     active: bool,
-    applied: Option<ContentPolicyGeneration>,
     pub icons: Icons,
     pub(super) panels: async_channel::Receiver<PanelRequest>,
     sign_ins: sign_in::SignIns,
@@ -227,12 +312,13 @@ impl CardPages {
             visible,
             private: profile.private,
             binding: Default::default(),
-            public_applied: None,
+            rules: RuleReceipts::default(),
             jobs: profile.jobs.clone(),
             product: profile.product(),
             permissions: profile.permissions.clone(),
             extensions: Arc::new(webext::WebExtensions::new(&profile.dir.path)),
             store: profile.store.clone(),
+            media: profile.media(),
             ready: Default::default(),
             live: HashMap::new(),
             discarded: Default::default(),
@@ -240,7 +326,6 @@ impl CardPages {
             serial: 0,
             panels,
             active: false,
-            applied: None,
             icons,
             sign_ins: sign_in::SignIns::new(profile),
         }
@@ -315,7 +400,7 @@ impl CardPages {
             self.jobs.clone(),
             self.partition,
             search.anonymous(self.public),
-            self.store.clone(),
+            (self.store.clone(), self.media.clone()),
         )
     }
     pub(crate) fn profile(&self) -> zephium_core::ids::ProfileId {
@@ -382,29 +467,15 @@ impl CardPages {
         requested: ContentPolicyGeneration,
         settlement: ContentRuleSettlement,
     ) -> bool {
-        let applied = if profile == self.partition.profile() {
-            &mut self.applied
+        let public = if profile == self.partition.profile() {
+            false
         } else if profile == self.public.profile() {
-            &mut self.public_applied
+            true
         } else {
             return false;
         };
-        if applied.is_some_and(|generation| generation.get() >= requested.get()) {
-            return true;
-        }
-        let ok = match settlement {
-            ContentRuleSettlement::Applied { generation } if generation == requested => {
-                *applied = Some(generation);
-                true
-            }
-            ContentRuleSettlement::Retained { generation, .. } => *applied == Some(generation),
-            _ => false,
-        };
-        self.ready.store(
-            ok && self.applied.is_some() && self.public_applied.is_some(),
-            Ordering::Release,
-        );
-        ok
+        self.rules
+            .settle(public, requested, settlement, &self.ready)
     }
     pub fn open(&mut self, card: CardId, url: &str, viewport: Option<Rect>) -> Option<ItemId> {
         let own = navigation::extension_page(url).is_some();
@@ -714,8 +785,10 @@ impl CardPages {
         if super::search::check_results(self.partition).is_some() {
             return None;
         }
+        // Nobody else learns what is looked at in a private window.
+        let films = !self.private && !matches!(self.partition, Partition::Ephemeral(_));
         self.ready()
-            .then(|| zephium_search::Pictures::new(&self.icons.reader))
+            .then(|| zephium_search::Pictures::new(&self.icons.reader).with_films(films))
     }
 
     pub fn downloads(
@@ -774,12 +847,24 @@ impl Icons {
         if let Some(rgba) = self.stored(url).await {
             return Some(rgba);
         }
-        let url = Url::parse(url).ok()?;
+        let icon = Url::parse(url).ok()?.join("/favicon.ico").ok()?;
+        self.ask(url, icon).await
+    }
+    /// The first of these addresses that answers with a picture.
+    pub async fn first_of(&self, url: &str, icons: &[String]) -> Option<Vec<u8>> {
+        for icon in icons.iter().filter_map(|icon| Url::parse(icon).ok()) {
+            if let Some(rgba) = self.ask(url, icon).await {
+                return Some(rgba);
+            }
+        }
+        None
+    }
+    async fn ask(&self, url: &str, icon: Url) -> Option<Vec<u8>> {
         self.routes.settled().await;
         let body = self
             .reader
             .read(ReadRequest {
-                url: url.join("/favicon.ico").ok()?,
+                url: icon,
                 expect: Expect::Raster,
                 max_bytes: 256 * 1024,
                 deadline: Instant::now() + Duration::from_secs(5),
@@ -789,11 +874,7 @@ impl Icons {
         if body.truncated {
             return None;
         }
-        let rgba = tokio::task::spawn_blocking(move || crate::raster::icon(&body.bytes))
-            .await
-            .ok()??;
-        self.save(url.as_str(), &rgba);
-        Some(rgba)
+        self.decode(url, body.bytes).await
     }
 }
 
