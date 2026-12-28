@@ -150,6 +150,17 @@ class Stack(unittest.TestCase):
     def issue(self):
         return measure.stack_issue(self.rows, self.samples, self.rows[0]["state"], False)
 
+    def test_release_requires_a_new_document_move_after_the_outside_probe(self):
+        self.samples[-1]["moves"] = self.samples[-2]["moves"]
+        self.assertEqual(self.issue(), "No document pointer movement after stack release")
+
+    def test_release_rechecks_the_point_previously_covered_by_the_agent(self):
+        for index in (6, 8):
+            with self.subTest(index=index):
+                self.rows[index]["x"] += 10
+                self.assertEqual(self.issue(), "Agent probe point changed")
+                self.rows[index]["x"] -= 10
+
     def test_topmost_hit_and_release_are_required(self):
         self.assertIsNone(self.issue())
         for i, wrong in [(2, "card"), (3, "tip"), (4, "page"), (5, "duplicate"),

@@ -587,7 +587,13 @@ def stack_issue(rows, samples, initial, video):
     if any(s["hidden"] for s in page) or any(b["sequence"] != a["sequence"] + 1
                                              for a, b in zip(page, page[1:])):
         return "Interrupted stack page samples"
-    if not page or page[-1]["moves"] <= page[0]["moves"]:
+    # The outside probe already moves the pointer over the document.
+    # Revisit the covered point and require a fresh move after release.
+    if any((row["x"], row["y"]) != (rows[5]["x"], rows[5]["y"]) for row in (rows[6], rows[8])):
+        return "Agent probe point changed"
+    release = rows[-1]["input_ms"]
+    before = next((s for s in reversed(page) if s["at_ms"] < release), None)
+    if not before or page[-1]["moves"] <= before["moves"]:
         return "No document pointer movement after stack release"
     if video:
         return video_issue(page)
