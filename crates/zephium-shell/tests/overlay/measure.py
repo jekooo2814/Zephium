@@ -100,10 +100,13 @@ def fixture(movie=None):
             start, end = 0, size - 1
             if request is not None:
                 match = re.fullmatch(r"bytes=([0-9]{1,8})-([0-9]{0,8})", request)
-                if match:
+                suffix = re.fullmatch(r"bytes=-([0-9]{1,8})", request)
+                if suffix:
+                    start = max(0, size - int(suffix[1]))
+                elif match:
                     start = int(match[1])
                     end = min(end, int(match[2] or end))
-                if not match or start > end:
+                if not (match or suffix) or start > end:
                     self.send_response(416)
                     self.send_header("Content-Range", f"bytes */{size}")
                     self.end_headers()

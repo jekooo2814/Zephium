@@ -81,6 +81,25 @@ class Page(unittest.TestCase):
             self.assertEqual([s["sequence"] for s in samples], [9])
 
 
+    def test_movie_suffix_ranges(self):
+        with tempfile.TemporaryDirectory() as folder:
+            movie = Path(folder) / "motion.mp4"
+            movie.write_bytes(b"0123456789")
+            with measure.fixture(movie) as (port, _):
+                conn = HTTPConnection("127.0.0.1", port, timeout=3)
+                self.addCleanup(conn.close)
+                for suffix, start in [("3", 7), ("15", 0), ("0", None), ("", None)]:
+                    conn.request("GET", "/motion.mp4", headers={"Range": f"bytes=-{suffix}"})
+                    reply = conn.getresponse()
+                    body = reply.read()
+                    if start is None:
+                        self.assertEqual(reply.status, 416)
+                        self.assertEqual(reply.headers["Content-Range"], "bytes */10")
+                    else:
+                        self.assertEqual(reply.status, 206)
+                        self.assertEqual(reply.headers["Content-Range"], f"bytes {start}-9/10")
+                        self.assertEqual(body, b"0123456789"[start:])
+
     def test_only_the_generated_movie_is_served_and_ranges_are_bounded(self):
         with tempfile.TemporaryDirectory() as folder:
             movie = Path(folder) / "motion.mp4"
