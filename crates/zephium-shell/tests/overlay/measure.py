@@ -368,9 +368,11 @@ def video_issue(samples):
                           or s["media_time"] is None or s["media_time"] < 0 for s in samples):
         return "Video playback missing or failed"
     last = samples[0]
+    previous_frames = last["video_frames"]
     for sample in samples[1:]:
-        if sample["video_frames"] < last["video_frames"]:
+        if sample["video_frames"] < previous_frames:
             return "Video playback restarted"
+        previous_frames = sample["video_frames"]
         if sample["at_ms"] - last["at_ms"] > 250:
             return "Video playback stalled"
         if sample["video_frames"] > last["video_frames"] and sample["media_time"] != last["media_time"]:

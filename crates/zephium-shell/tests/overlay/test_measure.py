@@ -114,6 +114,11 @@ class Page(unittest.TestCase):
                         self.assertEqual(reply.headers["Content-Type"], "video/mp4")
                         self.assertEqual(contents, data[5:19] if region == "bytes=5-18" else data[-14:])
 
+    def test_frame_counter_restart_between_media_time_changes(self):
+        page = [dict(at_ms=i * 40, video_frames=frames, media_time=media, video_error=False)
+                for i, (frames, media) in enumerate([(10, 1), (12, 1), (11, 2)])]
+        self.assertEqual(measure.video_issue(page), "Video playback restarted")
+
     def test_video_needs_both_presented_frames_and_advancing_media_time(self):
         page = [dict(at_ms=i * 40, video_frames=31 + i, media_time=(i % 5) / 30,
                      video_error=False) for i in range(12)]
