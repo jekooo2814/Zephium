@@ -33,8 +33,12 @@ mod host;
 pub use host::panels;
 #[cfg(windows)]
 pub use host::release_main_thread_host;
+#[cfg(windows)]
+mod view_construction;
 #[cfg(target_os = "macos")]
 pub use host::{extension_appearance, extension_window};
+#[cfg(windows)]
+pub use view_construction::ViewConstruction;
 /// Stop the preview worker on the STA before hiding the windows.
 #[cfg(windows)]
 pub fn stop_previews() {
@@ -42,7 +46,7 @@ pub fn stop_previews() {
     platform::windows::tab_preview::stop_previews();
 }
 #[cfg(any(target_os = "macos", target_os = "windows"))]
-pub use host::{stage_screen_bounds, ResultsFrame, ResultsRegion};
+pub use host::{stage_screen_bounds, PagePicture, ResultsFrame, ResultsRegion};
 #[cfg(target_os = "windows")]
 pub use wry::WebView2CompositionHost;
 mod layout_queue;
