@@ -3,14 +3,17 @@
 use super::*;
 mod a11y;
 mod card;
+mod documents;
 mod evening;
 mod everyday_places;
+#[cfg(feature = "measure")]
+mod feel;
 mod front;
 mod home;
 mod live;
 mod look;
 #[cfg(feature = "measure")]
-mod memory;
+pub(super) mod memory;
 mod morning;
 mod outside;
 mod pages;
@@ -20,7 +23,9 @@ mod quit;
 mod resize;
 mod searches;
 mod services;
+mod sessions;
 mod stand;
+mod start;
 mod talk;
 mod voice;
 mod watches;
@@ -91,6 +96,7 @@ pub trait Capture {
     fn previews(&self, except: Option<CardId>) -> Result<Vec<PixelsReady>>;
     /// Only whether the agent reader and workflow recorder got access.
     fn access(&self, id: CardId) -> Result<[tokio::sync::oneshot::Receiver<bool>; 2]>;
+    fn shown(&self, except: Option<CardId>) -> Vec<(CardId, Option<NavigationPresentationId>)>;
     fn freeze(&mut self, frames: Vec<Frame>) -> Result<()>;
     fn thaw(&mut self, cx: &mut gpui::App) -> bool;
     fn click(&self, id: CardId, url: &str, y: f64) -> Result<()>;
@@ -98,6 +104,8 @@ pub trait Capture {
     /// A press as the window gets it, which also moves the keyboard. It is
     /// made by calling it, once this is let go: it may draw at once.
     fn press(&self, id: CardId, url: Option<&str>, y: f64) -> Result<Option<Press>>;
+    /// The same at a point of the window, on a page however it lies.
+    fn press_at(&self, id: CardId, x: f64, y: f64) -> Result<Option<Press>>;
     fn product(&self) -> Result<zephium_host::product::Fixture>;
     fn move_page(&self, id: CardId, to: PagePosition) -> Result<()>;
     fn position(&self, id: CardId) -> Result<tokio::sync::oneshot::Receiver<Option<PagePosition>>>;
@@ -352,8 +360,21 @@ impl<H: Capture> Check<'_, H> {
         }
         Ok(())
     }
-    /// The pages on screen now. One still loading has no picture yet.
+    /// The pages on screen now. While an agent reads, one can leave or come
+    /// as its picture is taken, and then all of them are looked at again.
     async fn held(&self, except: Option<CardId>) -> Result<Vec<Held>> {
+        let mut pages = self.held_now(except).await?;
+        for _ in 0..2 {
+            let shown = self.host()?.borrow().shown(except);
+            let have = pages.iter().map(|p| (p.id, Some(p.navigation)));
+            if shown == have.collect::<Vec<_>>() {
+                break;
+            }
+            pages = self.held_now(except).await?;
+        }
+        Ok(pages)
+    }
+    async fn held_now(&self, except: Option<CardId>) -> Result<Vec<Held>> {
         let mut pages = vec![];
         // A page on its way to the screen has no picture until it is there.
         let since = std::time::Instant::now();
@@ -419,6 +440,12 @@ impl<H: Capture> Check<'_, H> {
                 painted: Cell::new(false),
             })
             .collect();
+        // What the live page's readback holds: the check's own page is green,
+        // the top of its own document a dark slate.
+        let colour: [u8; 3] = match live {
+            Some(id) if self.update(|s, _, _| s.local_pdf(id))? => [26, 54, 61],
+            _ => [23, 76, 66],
+        };
         // Native surfaces do not appear in the renderer's readback. Paint
         // their current previews in the same slots for just this draw.
         let host = self.host()?;
@@ -467,7 +494,8 @@ impl<H: Capture> Check<'_, H> {
                 }
             }
             // A live search is looked at as sharp as it was.
-            let sharp = std::env::var("ZEPHIUM_CHECK_ONLY").as_deref() == Ok("live");
+            let only = std::env::var("ZEPHIUM_CHECK_ONLY");
+            let sharp = matches!(only.as_deref(), Ok("live" | "asks"));
             let wide = if sharp { width } else { 1500 };
             let frame = resize::resize(image, wide, height * wide / width);
             // Kept even when a condition below fails, so it can be looked at.
@@ -477,9 +505,7 @@ impl<H: Capture> Check<'_, H> {
                 ensure!(
                     frame
                         .pixels()
-                        .filter(|p| p[0].abs_diff(23) < 12
-                            && p[1].abs_diff(76) < 12
-                            && p[2].abs_diff(66) < 12)
+                        .filter(|p| (0..3).all(|i| p[i].abs_diff(colour[i]) < 12))
                         .take(1000)
                         .count()
                         == 1000
@@ -593,6 +619,14 @@ impl<H: Capture> Check<'_, H> {
     /// Presses at the first point, goes over the others with the button down,
     /// and lets go at the last, a frame after every step as by hand.
     async fn drag(&mut self, way: &[gpui::Point<gpui::Pixels>]) -> Result<()> {
+        self.drag_seen(way, None).await
+    }
+    /// The same, with a picture after every step.
+    async fn drag_seen(
+        &mut self,
+        way: &[gpui::Point<gpui::Pixels>],
+        mut film: Option<&mut Vec<image::RgbaImage>>,
+    ) -> Result<()> {
         let (Some(&first), Some(&last)) = (way.first(), way.last()) else {
             return Ok(());
         };
@@ -623,6 +657,10 @@ impl<H: Capture> Check<'_, H> {
                 w.dispatch_event(event, cx);
             })?;
             self.pause(80).await;
+            if let Some(film) = &mut film {
+                self.pause(400).await;
+                film.push(self.cx.update(|w, _| w.render_to_image())??);
+            }
         }
         Ok(())
     }
@@ -1127,11 +1165,11 @@ async fn live<H: Capture>(check: &mut Check<'_, H>) {
     // Only these questions, one on each line, each seen near and from afar.
     if let Ok(asked) = std::env::var("ZEPHIUM_CHECK_ASK") {
         for (i, words) in asked.lines().enumerate() {
-            let asked = check.live_agent(words, 60 + i as u8 * 10, true).await;
-            if let Err(e) = asked {
-                eprintln!("CHECK {e:#}");
-                record(&format!("question {i}"), false);
+            let asked = check.asked(words, i).await;
+            if let Err(e) = &asked {
+                println!("SEEN {e:#}");
             }
+            record(&format!("question {i}"), asked.is_ok());
         }
         return;
     }
@@ -1146,7 +1184,7 @@ async fn live<H: Capture>(check: &mut Check<'_, H>) {
         if std::env::var("ZEPHIUM_CHECK_ONLY").is_ok_and(|only| !words.contains(only.as_str())) {
             continue;
         }
-        if let Err(e) = check.live_agent(words, n, false).await {
+        if let Err(e) = check.live_agent(words, n).await {
             if std::env::var_os("ZEPHIUM_AGENT_TRACE").is_some() {
                 eprintln!("CHECK {e:#}");
             }
@@ -1184,6 +1222,11 @@ pub async fn run<H: Capture>(
         .context("no workspace")?;
     #[cfg(feature = "measure")]
     println!("MEASURE scenes");
+    if std::env::var("ZEPHIUM_CHECK_ONLY").as_deref() == Ok("documents") {
+        check.documents().await?;
+        println!("PASS journey complete");
+        return Ok(());
+    }
     if std::env::var("ZEPHIUM_CHECK_ONLY").as_deref() == Ok("migration") {
         use zephium_host::migration::{MigrationAsk, MigrationState};
         ensure!(
@@ -1201,6 +1244,20 @@ pub async fn run<H: Capture>(
         })?;
         check.picture("migration-retry", None).await?;
         check.update(|s, _, cx| {
+            s.browse(zephium_host::contract::Ask::Bring(MigrationAsk::Review), cx);
+        })?;
+        ensure!(
+            check
+                .within_seconds("previous profile reviewed", 90, |s| {
+                    s.everyday
+                        .view
+                        .as_ref()
+                        .is_some_and(|v| matches!(v.bringing.as_ref(), MigrationState::Review(_)))
+                })
+                .await?
+        );
+        check.picture("migration-review", None).await?;
+        check.update(|s, _, cx| {
             s.browse(zephium_host::contract::Ask::Bring(MigrationAsk::Bring), cx);
         })?;
         ensure!(check.within_seconds("previous profile imported", 90, |s| {
@@ -1216,7 +1273,9 @@ pub async fn run<H: Capture>(
     }
     if std::env::var("ZEPHIUM_CHECK_ONLY").as_deref() == Ok("quit") {
         let profile = check.update(|s, _, _| s.store.scope().0.profile)?;
-        ensure!(zephium_page_surface::check_fixture(profile, port));
+        if !cfg!(windows) || std::env::var_os("ZEPHIUM_CHECK_REOPEN").is_none() {
+            ensure!(zephium_page_surface::check_fixture(profile, port));
+        }
         check.quit_with(port).await?;
         // The caller goes straight to App::close and request_quit.
         println!("PASS journey complete");
@@ -1338,7 +1397,7 @@ pub async fn run<H: Capture>(
     // One part alone, for work on it.
     if let Ok(
         only @ ("browse" | "card" | "stand" | "workflow" | "agent" | "morning" | "places" | "map"
-        | "outside" | "evening"),
+        | "outside" | "evening" | "start" | "sessions" | "feel"),
     ) = std::env::var("ZEPHIUM_CHECK_ONLY").as_deref()
     {
         let part = match only {
@@ -1347,10 +1406,16 @@ pub async fn run<H: Capture>(
             "stand" => check.stand().await,
             "morning" => check.morning().await,
             "evening" => check.evening().await,
+            "start" => check.start().await,
             "map" => check.map().await,
             "browse" => check.browse(false).await,
             "agent" => check.agent(port, today).await,
             "outside" => check.outside(port).await,
+            "sessions" => check.sessions().await,
+            #[cfg(feature = "measure")]
+            "feel" => check.feel().await,
+            #[cfg(not(feature = "measure"))]
+            "feel" => Err(anyhow::anyhow!("not the measuring build")),
             _ => check.workflow().await,
         };
         if let Err(why) = part {
@@ -1393,8 +1458,12 @@ pub async fn run<H: Capture>(
             || (std::env::var_os("ZEPHIUM_MODEL_ORIGIN").is_some()
                 && search == "http://127.0.0.1:8787")
     );
-    if scene!(agent, check.agent(port, today)).is_err() {
+    if let Err(why) = scene!(agent, check.agent(port, today)) {
+        println!("SEEN agent interrupted ({why:#})");
         record("agent interrupted", false);
+    }
+    if scene!(talk, check.talk(port)).is_err() {
+        record("talk interrupted", false);
     }
     if scene!(workflow, check.workflow()).is_err() {
         record("workflow interrupted", false);

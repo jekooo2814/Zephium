@@ -160,6 +160,7 @@ jobs:
           scripts/test-automatic-pip.mjs
           scripts/test-content-style-picker.mjs
           scripts/test-page-notifications.mjs
+          scripts/test-page-spot.mjs
           crates/zephium-webext-macos/tests/compat.test.mjs
           crates/zephium-webext/src/windows/*.test.mjs
           crates/zephium-workflows/tests/pages.test.mjs
