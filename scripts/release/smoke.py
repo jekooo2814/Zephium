@@ -145,16 +145,18 @@ def saved_state(root, accepted):
         raise RuntimeError("FAIL saved state")
 
 
-def reopen(cmd, root, env, output):
+def reopen(cmd, root, env, output, marker):
     # No addresses or draft supplied on restart. The marker belongs to this
     # launch because the previous clean quit removed its own.
     app = subprocess.Popen(cmd, env=env, **output)
     try:
         end = time.monotonic() + 120
-        while not list(root.glob(".session-*")):
+        while not (active := list(root.glob(".session-*"))):
             if app.poll() is not None or time.monotonic() >= end:
                 raise RuntimeError("Restore did not start")
             time.sleep(0.05)
+        if active != [marker]:
+            raise RuntimeError("Expected only the original profile on restore")
         subprocess.run([*cmd, "--quit-check"], env=env, check=True, timeout=15, **output)
         if app.wait(timeout=120) or list(root.glob(".session-*")):
             raise RuntimeError("Restored session did not close cleanly")
@@ -218,7 +220,8 @@ def check_launches(exe, root, token, log):
             if count == 1:
                 seed_draft(root, snapshot[0][0])
             step(f"{count} of 2 cards stored")
-        if snapshot[0][:2] != snapshot[1][:2] or not list(root.glob(".session-*")):
+        active = list(root.glob(".session-*"))
+        if snapshot[0][:2] != snapshot[1][:2] or len(active) != 1:
             raise RuntimeError("Expected one live Today session")
         started = time.monotonic()
         try:
@@ -234,7 +237,7 @@ def check_launches(exe, root, token, log):
         if list(root.glob(".session-*")):
             raise RuntimeError("The session was still open after a quit")
         saved_state(root, snapshot)
-        reopen(cmd, root, env, output)
+        reopen(cmd, root, env, output, active[0])
         saved_state(root, snapshot)
         print("PASS saved state same", flush=True)
         log.seek(0)

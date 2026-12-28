@@ -13,11 +13,13 @@ import smoke
 
 
 class Diagnostics(unittest.TestCase):
-    def exercise(self, status, out, err):
+    def exercise(self, status, out, err, *, extra_session=False, restored=("test",)):
         with tempfile.TemporaryDirectory() as tmp, redirect_stdout(out), redirect_stderr(err):
             root = Path(tmp)
             marker = root / ".session-test"
             marker.touch()
+            if extra_session:
+                (root / ".session-other").touch()
             store = root / "product"
             store.mkdir()
             db = store / "product-test.sqlite"
@@ -43,9 +45,13 @@ class Diagnostics(unittest.TestCase):
                 self.assertEqual(stderr, subprocess.STDOUT)
                 if cmd[-1] == "--quit-check":
                     stdout.write(b"quit requested\n")
-                    marker.unlink()
+                    sessions = list(root.glob(".session-*"))
+                    self.assertTrue(sessions)
+                    for active in sessions:
+                        active.unlink()
                 elif cmd[-1] == "--temporary":
-                    marker.touch()
+                    for profile in restored:
+                        (root / f".session-{profile}").touch()
                     first.poll.return_value = None
                 else:
                     count += 1
@@ -86,6 +92,15 @@ class Diagnostics(unittest.TestCase):
             "- first instance ended with 1",
         ])
         self.assertRegex(out.getvalue(), r"Quit wait \d+ ms")
+
+    def test_first_launch_requires_one_session(self):
+        with self.assertRaisesRegex(RuntimeError, "one live Today session"):
+            self.exercise(0, StringIO(), StringIO(), extra_session=True)
+
+    def test_restore_requires_only_the_original_profile(self):
+        for restored in [("other",), ("test", "other")]:
+            with self.subTest(restored=restored), self.assertRaisesRegex(RuntimeError, "original profile"):
+                self.exercise(0, StringIO(), StringIO(), restored=restored)
 
     def test_clean_quit_prints_timing_without_diagnostics(self):
         out, err = StringIO(), StringIO()
