@@ -2,6 +2,7 @@
 from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 from pathlib import Path
+import json
 import re
 import sqlite3
 import subprocess
@@ -13,7 +14,8 @@ import smoke
 
 
 class Diagnostics(unittest.TestCase):
-    def exercise(self, status, out, err, *, extra_session=False, restored=("test",)):
+    def exercise(self, status, out, err, *, extra_session=False, restored=("test",),
+                 window_profile="test", database_profile="test"):
         with tempfile.TemporaryDirectory() as tmp, redirect_stdout(out), redirect_stderr(err):
             root = Path(tmp)
             marker = root / ".session-test"
@@ -22,7 +24,7 @@ class Diagnostics(unittest.TestCase):
                 (root / ".session-other").touch()
             store = root / "product"
             store.mkdir()
-            db = store / "product-test.sqlite"
+            db = store / f"product-{database_profile}.sqlite"
             with sqlite3.connect(db) as con:
                 con.executescript("""
                     CREATE TABLE live_workspaces(id, day, archived);
@@ -35,8 +37,9 @@ class Diagnostics(unittest.TestCase):
             con.close()
             with sqlite3.connect(root / "meta.sqlite") as con:
                 con.execute("CREATE TABLE settings(key, value)")
-                con.execute("INSERT INTO settings VALUES('session.windows', ?)",
-                            ('[{"slot":0,"scope":{"workspace":"w"},"front":2}]',))
+                scope = {"profile": window_profile, "workspace": "w"}
+                windows = [{"slot": 0, "scope": scope, "front": 2}]
+                con.execute("INSERT INTO settings VALUES('session.windows', ?)", (json.dumps(windows),))
             con.close()
             count = 0
 
@@ -92,6 +95,12 @@ class Diagnostics(unittest.TestCase):
             "- first instance ended with 1",
         ])
         self.assertRegex(out.getvalue(), r"Quit wait \d+ ms")
+
+    def test_saved_window_and_database_must_match_the_active_profile(self):
+        for changes in ({"window_profile": "other"}, {"database_profile": "other"},
+                        {"window_profile": "other", "database_profile": "other"}):
+            with self.subTest(changes=changes), self.assertRaisesRegex(RuntimeError, "FAIL saved state"):
+                self.exercise(0, StringIO(), StringIO(), **changes)
 
     def test_first_launch_requires_one_session(self):
         with self.assertRaisesRegex(RuntimeError, "one live Today session"):

@@ -120,7 +120,8 @@ def seed_draft(root, workspace):
         con.commit()
 
 
-def saved_state(root, accepted):
+def saved_state(root, accepted, marker):
+    profile = marker.name.removeprefix(".session-")
     workspace, _, cold, _ = accepted[0]
     warm = accepted[1][2]
     path, = (root / "product").glob("product-*.sqlite")
@@ -136,11 +137,12 @@ def saved_state(root, accepted):
     with database(root / "meta.sqlite") as con:
         row = con.execute("SELECT value FROM settings WHERE key='session.windows'").fetchone()
         windows = json.loads(row[0]) if row else []
-    if not (rows(root) == accepted
+    if not (profile and path.name == f"product-{profile}.sqlite" and rows(root) == accepted
             and sorted(live) == sorted([(workspace, cold), (workspace, warm)])
             and opened == [(workspace, warm, accepted[1][3])]
             and edits == [(0, workspace, "", "Unfinished launch draft")]
             and len(windows) == 1 and windows[0]["slot"] == 0
+            and windows[0]["scope"].get("profile") == profile
             and windows[0]["scope"]["workspace"] == workspace and windows[0]["front"] == warm):
         raise RuntimeError("FAIL saved state")
 
@@ -236,9 +238,9 @@ def check_launches(exe, root, token, log):
             raise RuntimeError(f"The first instance ended with {status}")
         if list(root.glob(".session-*")):
             raise RuntimeError("The session was still open after a quit")
-        saved_state(root, snapshot)
+        saved_state(root, snapshot, active[0])
         reopen(cmd, root, env, output, active[0])
-        saved_state(root, snapshot)
+        saved_state(root, snapshot, active[0])
         print("PASS saved state same", flush=True)
         log.seek(0)
         found = [line for line in log.read().decode("utf-8", "replace").splitlines()
