@@ -20,7 +20,7 @@ def workers(pid):
                 re.findall(rb"(?m)^(\d+) (\d+)\r?$", raw)}
     raw = subprocess.check_output(["ps", "-axo", "pid=,rss=,comm="], timeout=4)
     return {int(pid): int(size) / 1024 for pid, size in
-            re.findall(rb"(?m)^\s*(\d+)\s+(\d+)\s+.*WebKit\.WebContent\s*$", raw)}
+            re.findall(rb"(?m)^[ \t]*(\d+)[ \t]+(\d+)[ \t]+.*WebKit\.WebContent[ \t]*\r?$", raw)}
 
 
 class Documents:
