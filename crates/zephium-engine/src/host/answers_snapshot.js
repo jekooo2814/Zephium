@@ -166,9 +166,10 @@ function answerSnapshot(find, listed, sized, thumb, siteMark) {
     const box = within(clock, ".vk_c,.kp-wholepage,.xpdopen,[data-attrid=local_time]");
     const heading = read(box, ".vk_gy.vk_sh,[data-attrid=location],[role=heading]");
     const place = heading && apply(test, /^(?:Time in|Hora (?:local )?en|Czas (?:lokalny )?(?:w|we)|Ortszeit in|Heure (?:locale )?[àa])\s+(.+)$/i, [heading]);
+    const timer = ".vk_bk.dDoNo,[data-attrid=time],[role=timer]";
     if (place) add({
-      kind: "time", clock: read(box, ".vk_bk.dDoNo,[data-attrid=time],time[role=timer],[role=timer]", 24),
-      date: read(box, ".vk_gy.vk_sh + div,.vk_gy.vk_sh ~ .vk_gy,time"),
+      kind: "time", clock: read(box, timer, 24),
+      date: read(box, `:is(.vk_gy.vk_sh + div,.vk_gy.vk_sh ~ .vk_gy,time):not(${timer})`),
       place: place[1],
     });
   }
