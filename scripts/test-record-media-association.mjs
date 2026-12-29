@@ -23,9 +23,9 @@ class Element {
   querySelector(){return null;}
 }
 const asset=readFileSync(process.argv[2]||new URL('../crates/zephium-agentic/assets/semantic-record-media-v1.js',import.meta.url),'utf8');
-assert.equal(asset.split('Object.freeze({evidence,invoke})').length,2);
+assert.equal(asset.split('Object.freeze({evidence,invoke,navigationStatus})').length,2);
 // Expose only the private revalidation predicate in this synthetic process.
-const program=asset.replace('Object.freeze({evidence,invoke})','Object.freeze({evidence,invoke,target})');
+const program=asset.replace('Object.freeze({evidence,invoke,navigationStatus})','Object.freeze({evidence,invoke,navigationStatus,target})');
 const page='https://catalog.example.test/product?id=7&variant=blue';
 function fixture({other=false, metadata=true, duplicate=false, changedUrl=false, responsive=false, pageImage=false, brand=null, declaredBrand=brand, largeDoc=false, negotiated=false}={}) {
   const document={nodeType:9,baseURI:page,URL:page};
@@ -60,6 +60,7 @@ function fixture({other=false, metadata=true, duplicate=false, changedUrl=false,
     for(let i=0;i<300;i++){const group=content.append(new Element('div'));for(let j=0;j<60;j++)group.append(new Element('span'));}
   }
   const context={Element,document,WeakRef,WeakMap,Map,Set,URL,JSON,AbortController,innerWidth:1000,innerHeight:800,
+    Performance,PerformanceEntry,Document:class {},
     location:{origin:new URL(page).origin},setTimeout,clearTimeout,addEventListener(){},fetch(){throw Error('no network in structural fixture');},btoa(){throw Error('no pixels in structural fixture');},
     getComputedStyle(node,pseudo){return {display:'block',visibility:'visible',backgroundImage:pseudo?'none':node.attrs.background||'none',content:''};}};
   if (negotiated) {
@@ -85,6 +86,7 @@ function fixture({other=false, metadata=true, duplicate=false, changedUrl=false,
   return {api,rows,heading,photo,script,document,head,item};
 }
 const large=fixture({brand:'Acme',pageImage:true,largeDoc:true});
+assert.equal(large.api.navigationStatus(),'','no status without navigation timing data');
 assert(large.rows.find(row=>row.k===2)?.r.includes(1),'an unrelated ARIA scan starved the declared page-entity image');
 assert(large.api.target({i:1,g:1,k:2,n:1}),'the bounded entity proof did not survive optional association exhaustion');
 const branded=fixture({brand:'Acme',pageImage:true});
@@ -189,6 +191,7 @@ function cardFixture({mixed=false,wrapped=true,duplicateId=false,extraVisual=fal
   }
   if(duplicateId)main.append(new Element('div',{id:'title-0'}));
   const context={Element,document,WeakRef,WeakMap,Map,Set,URL,JSON,AbortController,innerWidth:1000,innerHeight:800,
+    Performance,PerformanceEntry,Document:class {},
     location:{origin:new URL(page).origin},setTimeout,clearTimeout,addEventListener(){},fetch(){throw Error('no network');},btoa(){throw Error('no pixels');},
     getComputedStyle(node,pseudo){return {display:'block',visibility:'visible',backgroundImage:pseudo?'none':node.attrs.background||'none',content:''};}};
   runInNewContext(program,context);
