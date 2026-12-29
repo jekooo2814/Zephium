@@ -167,3 +167,9 @@ test('a field has no place to go back to, and a protected one says nothing', () 
   doc.select(2, 5, 2, 11);
   assert.equal(doc.spot()[1], 'apples');
 });
+
+test('capital dotted I before a quote does not shift the mark to the next node', () => {
+  const doc = page(['İİİİ ', 'GO ', 'elsewhere']);
+  assert.equal(doc.mark('go'), 1);
+  assert.equal(doc.mark('g o'), 1);
+});

@@ -242,12 +242,14 @@
     return best;
   }
 
+  // Lowercasing U+0130 produces two code units. Keep offsets in the original text.
+  const foldQuote = (text) => lower(text.replace(/\u0130/g, "i"));
+
   // Words as the reader hands them on: with a space wherever a link or bold
   // begins or ends, and without what the page puts between them. Compared
   // letter by letter, and by pieces where something stands in the middle.
   function findLoosely(index, needle) {
-    const whole = lower(index.hay);
-    const hay = whole.length === index.hay.length ? whole : index.hay;
+    const hay = foldQuote(index.hay);
     const places = new Uint32Array(hay.length);
     const letters = [];
     for (let at = 0; at < hay.length; at += 1) {
@@ -255,7 +257,7 @@
       places[letters.length] = at;
       letters.push(hay[at]);
     }
-    const solid = letters.join(""), want = bare(lower(needle));
+    const solid = letters.join(""), want = bare(foldQuote(needle));
     if (want.length < 2) return null;
     let from = solid.indexOf(want), to = from + want.length;
     if (from < 0) {
@@ -276,7 +278,7 @@
     if (needle.length < 2) return null;
     const left = bare(before), right = bare(after);
     let at = placeOf(index.hay, needle, left, right), size = needle.length;
-    if (at < 0) at = placeOf(lower(index.hay), lower(needle), lower(left), lower(right));
+    if (at < 0) at = placeOf(foldQuote(index.hay), foldQuote(needle), foldQuote(left), foldQuote(right));
     if (at < 0 && !left && !right) {
       const loose = findLoosely(index, needle);
       if (loose) { at = loose[0]; size = loose[1] - at; }
