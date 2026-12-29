@@ -207,8 +207,8 @@
     let to = position(index, chosen.endContainer, chosen.endOffset);
     while (from < to && hay[from] === " ") from += 1;
     while (to > from && hay[to - 1] === " ") to -= 1;
-    if (to - from < 2) return "N";
     const text = whole(hay.slice(from, Math.min(to, from + MAX_SPOT_TEXT)));
+    if (text.trim().length < 2) return "N";
     const end = from + text.length;
     return "S:" + stringify([
       whole(hay.slice(Math.max(0, from - MAX_SPOT_SEEN), from)),

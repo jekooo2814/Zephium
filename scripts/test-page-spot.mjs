@@ -149,10 +149,13 @@ test('long words keep their beginning, and no half of a character', () => {
 });
 
 test('the page text limit applies inside a node as well as between nodes', () => {
-  const doc = page(['x'.repeat(1_999_996), 'keptoutside']);
+  const doc = page(['x'.repeat(1_999_995), 'kept\u{1f34e}after']);
   doc.select(1, 0, 1, 11);
   assert.deepEqual(doc.spot().slice(1), ['kept', '']);
-  doc.select(1, 4, 1, 11);
+  // The index ends halfway through the apple. A lone letter cannot be marked.
+  doc.select(1, 3, 1, 11);
+  assert.equal(doc.spot(), null);
+  doc.select(1, 6, 1, 11);
   assert.equal(doc.spot(), null);
 });
 
