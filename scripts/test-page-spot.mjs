@@ -148,6 +148,14 @@ test('long words keep their beginning, and no half of a character', () => {
   assert.equal(after, '\u{1f34e}'.repeat(100));
 });
 
+test('the page text limit applies inside a node as well as between nodes', () => {
+  const doc = page(['x'.repeat(1_999_996), 'keptoutside']);
+  doc.select(1, 0, 1, 11);
+  assert.deepEqual(doc.spot().slice(1), ['kept', '']);
+  doc.select(1, 4, 1, 11);
+  assert.equal(doc.spot(), null);
+});
+
 test('a field has no place to go back to, and a protected one says nothing', () => {
   const field = (start, end, name = null) => ({
     tagName: 'INPUT',

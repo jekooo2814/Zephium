@@ -121,11 +121,11 @@
       }
     });
     for (let node = walker.nextNode(); node !== null; node = walker.nextNode()) {
-      if (++nodes > MAX_TEXT_NODES || length > MAX_HAY) break;
+      if (++nodes > MAX_TEXT_NODES || length >= MAX_HAY) break;
       const data = node.data;
       let out = "";
       const startGap = gap;
-      for (let index = 0; index < data.length; index += 1) {
+      for (let index = 0; index < data.length && length + out.length < MAX_HAY; index += 1) {
         if (space(data.charCodeAt(index))) {
           if (!gap) { out += " "; gap = true; }
         } else {
@@ -177,7 +177,7 @@
     if (!segment) return index.hay.length;
     let at = segment.start, gap = segment.gap;
     if (segment.node !== container) return at;
-    for (let raw = 0; raw < offset; raw += 1) {
+    for (let raw = 0; raw < offset && at < index.hay.length; raw += 1) {
       const white = space(container.data.charCodeAt(raw));
       if (white && gap) continue;
       at += 1;
