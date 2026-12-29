@@ -196,7 +196,7 @@ function answerSnapshot(find, listed, sized, thumb, siteMark) {
     const firstText = field(firstLabel, 96);
     const named = firstText && apply(test, /[a-zÀ-ž]/i, [firstText]);
     const sentence = named && field(apply(parent, firstLabel, []), 192);
-    const amount = sentence && apply(test, /^([0-9][0-9.,\s]*?)\s+(.+?)\s*(?:=|equals|équivaut à|vaut)$/i, [sentence]);
+    const amount = sentence && apply(test, /^([0-9][0-9.,\s]*?)\s+(.+?)\s*(?:=|equals|equivale a|équivaut à|vaut)$/i, [sentence]);
     add({
       kind: "currency",
       from: read(currency, "[data-attrid=from_amount]", 64) ||
