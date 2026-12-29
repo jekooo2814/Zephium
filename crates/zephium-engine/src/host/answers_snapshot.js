@@ -43,7 +43,7 @@ function answerSnapshot(find, listed, sized, thumb, siteMark) {
   const instead = field(find("#fprsl"), 512) ||
     field(find('#topstuff [role="heading"] + a[href^="/search?"]'), 512);
   if (instead) add({ kind: "instead", words: instead });
-  const oneVisible = (root, selector) => {
+  const visibleMatch = (root, selector, unique) => {
     if (!root) return;
     const nodes = apply(many, root, [selector]);
     let only;
@@ -51,10 +51,13 @@ function answerSnapshot(find, listed, sized, thumb, siteMark) {
       const node = apply(item, nodes, [i]);
       if (!node) return only;
       if (!visible(node)) continue;
+      if (!unique) return node;
       if (only) return;
       only = node;
     }
   };
+  const oneVisible = (root, selector) => visibleMatch(root, selector, true);
+  const firstVisible = (root, selector) => visibleMatch(root, selector, false);
   const weather = find("#wob_wc");
   if (visible(weather)) {
     const primary = select(weather, "#wob_tm");
@@ -222,12 +225,12 @@ function answerSnapshot(find, listed, sized, thumb, siteMark) {
       });
     }
   }
-  const dictionary = find('[data-dobid="hdw"]');
-  if (visible(dictionary)) {
+  const dictionary = firstVisible(find('html'), '[data-dobid="hdw"]');
+  if (dictionary) {
     const entry = within(dictionary, ".lr_container,.lr_dct_ent,[data-dobid=entry],[data-attrid=dictionary],[role=definition],section:has([data-dobid=dfn])");
     add({
       kind: "definition", word: field(dictionary, 128),
-      part: read(entry, ".YrbPuc,[data-dobid=pos]", 64),
+      part: field(firstVisible(entry, ".YrbPuc,[data-dobid=pos]"), 64),
       meanings: list(entry, '[data-dobid="dfn"]', 8, (part) => ({ text: field(part, 1024) })),
     });
   }
@@ -236,7 +239,7 @@ function answerSnapshot(find, listed, sized, thumb, siteMark) {
   if (visible(translated)) {
     const box = within(translated, "#tw-container,#tw-main") || translated;
     add({
-      kind: "translation", said: read(translated, "span", 1024),
+      kind: "translation", said: field(firstVisible(translated, "span"), 1024),
       asked: read(box, "#tw-source-text-ta", 1024),
       sound: field(select(box, "#tw-target-rmn.tw-data-text"), 1024),
       language: read(box, ".target-language", 48),
