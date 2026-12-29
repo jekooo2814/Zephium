@@ -34,7 +34,7 @@ const hiddenText = 'script,style,svg,template,noscript,[hidden],[inert],[aria-hi
 // Not on the page at all. What is only hidden from a voice still is.
 const unseen = 'script,style,svg,template,noscript,[hidden],[style*="display:none" i],[style*="display: none" i]';
 const excluded = hiddenText +
-  ',a[rel~="sponsored"],.result--ad,#tads,#tadsb,.uEierd,[data-text-ad],.commercial-unit-desktop-top,.related-question-pair,[data-initq],#bres,g-accordion-expander,[aria-label="People also ask"],[aria-label="AI Overview"],[data-attrid="wa:/description"],[jsname="N760b"],.b_ad,[data-layout="ad"],[data-type="ad"],[data-testid="ad"],[aria-label="Sponsored"],[aria-label="Sponsorisé"],[aria-label="Sponsorisé par"],[aria-label="Annonces"],[aria-label="Ads"]';
+  ',a[rel~="sponsored"],.result--ad,#tads,#tadsb,.uEierd,[data-text-ad],.commercial-unit-desktop-top,.related-question-pair,[data-initq],#bres,g-accordion-expander,[aria-label="People also ask"],[aria-label="AI Overview"],[data-attrid="wa:/description"],[jsname="N760b"],.b_ad,[data-layout="ad"],[data-type="ad"],[data-testid="ad"],[aria-label="Sponsored"],[aria-label="Patrocinado"],[aria-label="Sponsorisé"],[aria-label="Sponsorisé par"],[aria-label="Annonces"],[aria-label="Ads"]';
 const escape = (value) => {
   let out = "";
   for (let i = 0; i < value.length; i++) {
