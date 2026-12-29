@@ -35,6 +35,9 @@
 
   // Select a substantial playing video, not a muted autoplay thumbnail. Respect
   // the site's PiP policy and leave manual native presentation alone.
+  const outside = (rect, view) => rect.bottom <= 0 || rect.right <= 0
+    || rect.top >= view.innerHeight || rect.left >= view.innerWidth;
+  const hiddenFrames = new Set();
   let largest = null, largestArea = 0;
   const documents = [document], depths = [0];
   let docCount = 1, nodeCount = 0;
@@ -42,6 +45,14 @@
     const root = documents[index], doc = root.ownerDocument || root;
     if (doc.pictureInPictureElement) return false;
     if (doc.fullscreenElement || doc.webkitFullscreenElement) continue;
+    // Still check offscreen documents for manual PiP before picking a player.
+    const frameElement = doc.defaultView.frameElement;
+    if (root === doc && frameElement) {
+      const parent = frameElement.ownerDocument;
+      const bounds = frameElement.getBoundingClientRect();
+      if (hiddenFrames.has(parent) || !bounds.width || !bounds.height || outside(bounds, parent.defaultView))
+        hiddenFrames.add(doc);
+    }
     const walker = doc.createTreeWalker(root, 1);
     let node;
     while (nodeCount < 4096 && (node = walker.nextNode())) {
@@ -63,15 +74,14 @@
     for (let i = 0; i < videos.length && i < 32; i++) {
       const video = videos[i];
       if (active(video)) return false;
-      if (video.webkitPresentationMode === 'fullscreen') continue;
+      if (hiddenFrames.has(doc) || video.webkitPresentationMode === 'fullscreen') continue;
       if (video.paused || video.ended || video.readyState < 2 || video.muted || video.volume === 0
         || video.disablePictureInPicture || video.videoWidth === 0 || video.videoHeight === 0) continue;
       if (!(doc.pictureInPictureEnabled && typeof video.requestPictureInPicture === 'function')
         && !(typeof video.webkitSupportsPresentationMode === 'function'
           && video.webkitSupportsPresentationMode('picture-in-picture'))) continue;
       const rect = video.getBoundingClientRect();
-      if (rect.width < 160 || rect.height < 90 || rect.bottom <= 0 || rect.right <= 0
-        || rect.top >= doc.defaultView.innerHeight || rect.left >= doc.defaultView.innerWidth) continue;
+      if (rect.width < 160 || rect.height < 90 || outside(rect, doc.defaultView)) continue;
       const area = rect.width * rect.height;
       if (area > largestArea) {
         largest = video;

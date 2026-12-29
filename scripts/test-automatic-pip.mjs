@@ -499,3 +499,27 @@ test('native WebKit fullscreen in a frame stays intact without a document fullsc
   assert.equal(await parent.run('leave', 3), true);
   assert.equal(video.webkitPresentationMode, 'picture-in-picture');
 });
+
+test('automatic PiP waits until the outer frame of a nested player is in view', async () => {
+  const parent = fixture(), child = fixture(), nested = fixture();
+  let top = 800;
+  const outer = {
+    localName: 'iframe', contentDocument: child.doc, ownerDocument: parent.doc,
+    getBoundingClientRect: () => ({ left: 0, right: 640, top, bottom: top + 360, width: 640, height: 360 }),
+  };
+  const inner = {
+    localName: 'iframe', contentDocument: nested.doc, ownerDocument: child.doc,
+    getBoundingClientRect: () => nested.video.getBoundingClientRect(),
+  };
+  parent.doc.nodes = [outer];
+  child.doc.nodes = [inner];
+  child.doc.defaultView.frameElement = outer;
+  nested.doc.defaultView.frameElement = inner;
+
+  assert.equal(await parent.run('leave', 1), false);
+  assert.equal(nested.doc.pictureInPictureElement, null);
+  await parent.run('return', 2);
+  top = 100;
+  assert.equal(await parent.run('leave', 3), true);
+  assert.equal(nested.doc.pictureInPictureElement, nested.video);
+});
