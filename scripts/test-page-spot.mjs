@@ -44,12 +44,12 @@ function page(texts, { active = null } = {}) {
       return { top: 0 };
     }
   }
-  let chosen = null;
+  let chosen = null, lastRange = null;
   const document = {
     body: {},
     documentElement: {},
     activeElement: active,
-    createRange: () => new Range(),
+    createRange: () => (lastRange = new Range()),
     createTreeWalker: (_root, _show, filter) => {
       const kept = nodes.filter(node => filter.acceptNode(node) === 1);
       let at = 0;
@@ -88,6 +88,7 @@ function page(texts, { active = null } = {}) {
   const { recipe } = context.__zephiumPageAssistV1;
   return {
     recipe,
+    markEnd: () => [lastRange.endContainer.order, lastRange.endOffset],
     select(first, from, last, to) {
       chosen = new Range();
       chosen.setStart(nodes[first], from);
@@ -105,6 +106,13 @@ function page(texts, { active = null } = {}) {
     },
   };
 }
+
+test('a partial quote stops at the last matching fragment', () => {
+  const kept = 'This paragraph still contains the beginning of the quote';
+  const doc = page([kept, 'Unrelated text in the next paragraph. '.repeat(5)]);
+  assert.equal(doc.mark(kept + ' A passage that has since been removed from the page.'), 0);
+  assert.deepEqual(doc.markEnd(), [0, kept.length]);
+});
 
 const list = ['Buy  apples\n', 'today. ', 'Sell apples tomorrow. ', 'Keep apples.'];
 

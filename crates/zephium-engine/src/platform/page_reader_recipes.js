@@ -257,7 +257,7 @@
     }
     const solid = letters.join(""), want = bare(lower(needle));
     if (want.length < 2) return null;
-    let from = solid.indexOf(want), to = from + want.length;
+    let from = solid.indexOf(want), to = from < 0 ? 0 : from + want.length;
     if (from < 0) {
       const most = want.length * 1.5 + 200;
       for (let at = 0; at + PIECE <= want.length; at += PIECE / 2) {
