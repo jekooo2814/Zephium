@@ -15,11 +15,17 @@ use super::ask::measured;
 use super::Shell;
 
 /// Long enough to read twice.
-const STAYS: Duration = Duration::from_secs(8);
+pub(super) const STAYS: Duration = Duration::from_secs(8);
+
+#[cfg(all(windows, debug_assertions, feature = "check-app"))]
+const CLEANUP_NOTICE: &str =
+    "Some private data could not be erased yet. Zephium will try again at the next start.";
 
 #[derive(Default)]
 pub(super) struct Notices {
-    message: Option<(gpui::SharedString, Sign, gpui::Task<()>)>,
+    pub(super) link: Option<super::links::Offer>,
+    pub(super) moving: Option<gpui::Task<()>>,
+    pub(super) message: Option<(gpui::SharedString, Sign, gpui::Task<()>)>,
     pub(super) undo_space: Option<crate::model::SpaceId>,
     pub(super) undo_seen: Option<(zephium_host::product::ResourceId, String)>,
     height: std::rc::Rc<std::cell::Cell<f32>>,
@@ -48,12 +54,18 @@ impl Shell {
         sign: Sign,
         cx: &mut Context<Self>,
     ) {
+        #[cfg(all(windows, debug_assertions, feature = "check-app"))]
+        if &message[..] == CLEANUP_NOTICE {
+            println!("NOTICE {message}");
+        }
         let leaves = cx.spawn(async move |this, cx| {
             cx.background_executor().timer(STAYS).await;
             let _ = this.update(cx, |this, cx| this.quiet(cx));
         });
+        self.notices.link = None;
         self.notices.undo_space = None;
         self.notices.undo_seen = None;
+        self.heard.announcer.say(&message);
         self.notices.message = Some((message, sign, leaves));
         cx.notify();
     }
@@ -66,6 +78,7 @@ impl Shell {
     }
 
     pub(super) fn quiet(&mut self, cx: &mut Context<Self>) {
+        self.notices.link = None;
         self.notices.undo_space = None;
         self.notices.undo_seen = None;
         self.notices.message = None;
@@ -85,20 +98,47 @@ impl Shell {
             .notices
             .message
             .as_ref()
+            .filter(|_| {
+                self.notices
+                    .link
+                    .as_ref()
+                    .is_none_or(|offer| self.place.card() == Some(offer.card))
+            })
             .map(|(words, sign, _)| (words.clone(), *sign));
-        if unsaved.is_none() && said.is_none() {
+        #[cfg(all(windows, debug_assertions, feature = "check-app"))]
+        if let Some((words, _)) = &said
+            && &words[..] == CLEANUP_NOTICE
+        {
+            static RENDERED: std::sync::Once = std::sync::Once::new();
+            RENDERED.call_once(|| println!("PASS cleanup notice rendered"));
+        }
+        let interrupted = self.shown_card().and_then(|card| {
+            self.board
+                .borrow()
+                .interruptions
+                .get(&card)
+                .map(|line| (card, line.words))
+        });
+        if unsaved.is_none() && said.is_none() && interrupted.is_none() {
             return None;
         }
         let width = size::ask().min(px(cw) - space::s24());
         let foot = if self.flow.grab.is_some() {
             size::table_row() + space::s32() + space::s12()
+        } else if self.place == super::Place::Canvas
+            && (self.working.chosen.is_some() || self.working.new.is_some())
+        {
+            // What is said to an agent stands there, and stays to be read.
+            space::s16() + self.island.settled() + space::s8()
         } else {
             space::s16()
         };
         let shell = cx.entity().downgrade();
         let tall = self.notices.height.clone();
         let height = px(tall.get()).max(size::control_l());
-        let at = point((px(cw) - width) / 2., px(ch) - foot - height);
+        let left = self.whole_talk(px(cw), cx).unwrap_or_default();
+        let left = left.min(px(cw) - width - space::s24());
+        let at = point(left + (px(cw) - left - width) / 2., px(ch) - foot - height);
         let el = div()
             .absolute()
             .left(at.x)
@@ -107,6 +147,17 @@ impl Shell {
             .flex()
             .flex_col()
             .gap(space::s8())
+            .children(interrupted.map(|(card, words)| {
+                Notice::new("capture-ended", Sign::Wrong, words)
+                    .width(width)
+                    .action(
+                        Button::icon("dismiss-capture", Sign::Close, "Close")
+                            .size(ButtonSize::Small)
+                            .on_press(
+                                self.on_shell(cx, move |s, _, cx| s.dismiss_interruption(card, cx)),
+                            ),
+                    )
+            }))
             .children(unsaved.map(|words| {
                 Notice::new("unsaved", Sign::Warning, words)
                     .tone(Tone::Wait)
@@ -114,6 +165,9 @@ impl Shell {
             }))
             .children(said.map(|(words, sign)| {
                 let notice = Notice::new("said", sign, words).width(width);
+                if let Some(offer) = &self.notices.link {
+                    return self.link_actions(notice, offer, cx);
+                }
                 if let Some(id) = self.notices.undo_space {
                     return notice.action(
                         Button::new("space-undo", "Undo")

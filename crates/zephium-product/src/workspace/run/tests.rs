@@ -52,6 +52,7 @@ impl Host for Fixture {
                     effect: Effect::Irreversible,
                     target: "https://example.org".into(),
                     preview: "Compare body".into(),
+                    cost: None,
                 }],
             });
         }
@@ -70,6 +71,7 @@ impl Host for Fixture {
                 effect: Effect::Send,
                 target: "https://example.org".into(),
                 preview: "Send the draft to Alex".into(),
+                cost: None,
             }],
         })
     }
@@ -157,6 +159,8 @@ async fn setup() -> (tempfile::TempDir, RunService<Fixture>, Scope, Request) {
         beside: false,
         workspace: false,
         workflows: vec![],
+        before: vec![],
+        after: None,
     };
     (directory, service(product), scope, request)
 }
@@ -201,11 +205,31 @@ async fn proposal(run: &mut Run<Fixture>) -> ResourceId {
     run.execute(Tool::Use {
         source: run.state.sources.len() as u16,
         index: 0,
+        why: "To see the body alone".into(),
     })
     .await
     .unwrap();
     run.save().await.unwrap();
     run.pending.as_ref().unwrap().0
+}
+
+#[tokio::test]
+async fn stop_overtakes_a_queued_approval_even_when_the_queue_is_full() {
+    let (_dir, service, scope, request) = setup().await;
+    let mut run = service.start(scope, request).await.unwrap();
+    let approval = proposal(&mut run).await;
+    let control = run.control();
+    control.decide(approval, true).unwrap();
+    while control.correct("Wait".into()).is_ok() {}
+    control.stop().unwrap();
+    control.pause().unwrap(); // A simultaneous shutdown cannot turn Stop into Pause.
+    let command = run.recv.recv().await.unwrap();
+    run.command(command).await.unwrap();
+    assert_eq!(run.status_now(), TaskState::Cancelled);
+    assert_eq!(run.host.sent.load(Ordering::SeqCst), 0);
+    assert!(run.pending.is_none());
+    assert_eq!(control.decide(approval, true), Err(Error::Stale));
+    service.product.close().await.unwrap();
 }
 
 #[tokio::test]
@@ -239,7 +263,8 @@ async fn stale_approval_and_restart_cannot_repeat_a_lost_send() {
         restored
             .execute(Tool::Use {
                 source: 1,
-                index: 0
+                index: 0,
+                why: "To see the body alone".into()
             })
             .await,
         Err(Error::Invalid)
@@ -269,6 +294,54 @@ async fn stale_approval_and_restart_cannot_repeat_a_lost_send() {
     let log = format!("{history:?}");
     assert!(!log.contains("Ignore") && !log.contains("letters") && !log.contains("hidden"));
     service.product.close().await.unwrap();
+}
+
+/// What they say to it while it works is there again after a restart, in
+/// its order and once, although nothing was answered yet.
+#[tokio::test]
+async fn what_was_said_to_it_outlives_the_app() {
+    let (dir, service, scope, request) = setup().await;
+    let mut run = service.start(scope, request.clone()).await.unwrap();
+    for words in ["Only the last week", "And in euros"] {
+        run.command(Command::Correct(words.into())).await.unwrap();
+    }
+    let key = run.key();
+    drop(run);
+    let product = crate::tests::reopen(&dir, service.product.clone(), scope).await;
+    let (asked, _, said) = self::service(product.clone()).said(key).await.unwrap();
+    assert_eq!(asked, request.words);
+    assert_eq!(said, ["Only the last week", "And in euros"]);
+    product.close().await.unwrap();
+}
+
+/// A question that failed and was asked again is one conversation after a
+/// restart too, and can still be gone on with.
+#[tokio::test]
+async fn a_question_asked_again_follows_the_one_that_failed() {
+    let (dir, service, scope, mut request) = setup().await;
+    let card = |run: &Run<_>| run.state.agent;
+    let failed = service.start(scope, request.clone()).await.unwrap();
+    request.after = Some(card(&failed));
+    let mut again = service.start(scope, request.clone()).await.unwrap();
+    again.command(Command::Pause).await.unwrap();
+    // One that was removed in the meantime takes nothing away.
+    request.after = Some(CardId::generate());
+    let mut alone = service.start(scope, request.clone()).await.unwrap();
+    alone.command(Command::Pause).await.unwrap();
+    let (first, key, other) = (card(&failed), again.key(), alone.key());
+    drop((failed, again, alone));
+    let product = crate::tests::reopen(&dir, service.product.clone(), scope).await;
+    let cards = async |run| {
+        let task = product.read(scope, Query::Task(run)).await.unwrap();
+        let View::Task(task) = task else { panic!() };
+        task.context.cards
+    };
+    let asked: Vec<_> = request.selected.iter().map(|s| s.card).collect();
+    assert_eq!(cards(key.run).await, [&asked[..], &[first]].concat());
+    assert_eq!(cards(other.run).await, asked);
+    let service = self::service(product.clone());
+    assert_eq!(service.resume(key).await.map(|_| ()), Ok(()));
+    product.close().await.unwrap();
 }
 
 #[tokio::test]
@@ -713,6 +786,8 @@ async fn a_page_the_run_opened_reads_after_it_moves_but_a_chosen_card_does_not()
                 workspace: false,
                 workflows: vec![],
                 typed: false,
+                before: vec![],
+                after: None,
             },
         )
         .await
@@ -747,7 +822,13 @@ async fn a_page_the_run_opened_reads_after_it_moves_but_a_chosen_card_does_not()
             run.read(run.state.queue[0].clone()).await.unwrap();
         }
         let source = run.state.sources.len() as u16;
-        run.execute(Tool::Use { source, index: 0 }).await.unwrap();
+        run.execute(Tool::Use {
+            source,
+            index: 0,
+            why: "To see the body alone".into(),
+        })
+        .await
+        .unwrap();
         let id = run.pending.as_ref().unwrap().0;
         assert!(run
             .events
@@ -773,6 +854,8 @@ async fn an_address_opens_once_and_a_site_only_a_few_times() {
                 beside: false,
                 workspace: false,
                 workflows: vec![],
+                before: vec![],
+                after: None,
             },
         )
         .await
@@ -913,7 +996,8 @@ async fn a_page_cannot_ask_for_an_action_or_expose_its_query_in_a_question() {
     assert!(run
         .execute(Tool::Use {
             source: 1,
-            index: 0
+            index: 0,
+            why: "To see the body alone".into()
         })
         .await
         .is_err());

@@ -60,7 +60,6 @@ pub const IN_USE: &[&str] = &[
     "tool.tasks",
     "tool.time",
     "tool.ai",
-    "launcher.toggle",
     "tool.history",
     "tool.bookmarks",
     "tool.downloads",

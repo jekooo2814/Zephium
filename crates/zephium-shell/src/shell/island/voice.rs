@@ -19,6 +19,7 @@ impl Shell {
             .pl(space::s12())
             .pr(space::s6());
         let close = Button::icon("voice-cancel", Sign::Close, "Cancel voice")
+            .help_above()
             .help_keys("Esc")
             .size(ButtonSize::Small)
             .on_press(self.on_shell(cx, |s, _, cx| s.cancel_voice(cx)));
@@ -33,19 +34,28 @@ impl Shell {
         match voice {
             Voice::Live(line, muted) => base
                 .child(div().min_w_0().flex_1().child(line))
-                .child(
-                    Button::new("live-mute", if muted { "Resume" } else { "Mute" })
-                        .size(ButtonSize::Small)
-                        .on_press(self.on_shell(cx, move |s, _, _| s.mute_live(!muted))),
-                )
+                .when(self.live_open(), |el| {
+                    el.child(
+                        Button::new("live-mute", if muted { "Resume" } else { "Mute" })
+                            .size(ButtonSize::Small)
+                            .on_press(self.on_shell(cx, move |s, _, _| s.mute_live(!muted))),
+                    )
+                })
                 .child(close),
-            Voice::Disconnected(why) => base
+            Voice::Disconnected(why, setting, again) => base
                 .child(label(why))
-                .child(
-                    Button::new("live-retry", "Try again")
+                .child(if setting.is_empty() {
+                    Button::new("live-retry", again)
                         .size(ButtonSize::Small)
-                        .on_press(self.on_shell(cx, |s, w, cx| s.start_live(w, cx))),
-                )
+                        .on_press(self.on_shell(cx, |s, w, cx| s.start_live(w, cx)))
+                } else {
+                    Button::new("live-settings", "Settings")
+                        .size(ButtonSize::Small)
+                        .on_press(self.on_shell(cx, move |s, _, cx| {
+                            s.cancel_voice(cx);
+                            cx.open_url(setting)
+                        }))
+                })
                 .child(close),
             Voice::Listening(line) => base
                 .child(div().min_w_0().flex_1().child(line))

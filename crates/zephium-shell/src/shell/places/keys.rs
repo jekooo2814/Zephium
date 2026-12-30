@@ -8,11 +8,12 @@ use gpui::{
     NoAction, SharedString, Stateful,
 };
 use zephium_core::commands;
+use zephium_core::ports::engine::PAGE_ESCAPE;
 
 pub(super) use super::keyboard::shown;
 use super::keyboard::{self, written};
 use super::Panel;
-use crate::shell::{actions::*, page::PageAsk, Shell};
+use crate::shell::{actions::*, page::PageAsk, Command, Shell};
 
 pub(in crate::shell) struct Known {
     pub id: &'static str,
@@ -69,7 +70,6 @@ known! {
         "tool.tasks" OpenTasks "Tasks"
         "tool.time" OpenTime "Time"
         "tool.ai" AskField "Ask"
-        "launcher.toggle" NewPage "Open the field from anywhere"
         "tool.history" OpenHistory "History"
         "tool.bookmarks" OpenBookmarks "Bookmarks"
         "tool.downloads" Downloads "Downloads"
@@ -136,14 +136,16 @@ fn known(id: &str) -> Option<&'static Known> {
     KNOWN.iter().find(|k| k.id == id)
 }
 
+/// What a command of the windows is called, if it does something here.
+pub(crate) fn name_of(id: &str) -> Option<&'static str> {
+    known(id).map(|known| known.name)
+}
+
 /// Binds every command that differs from what is bound now.
 fn rebind(want: impl Iterator<Item = (&'static str, Option<String>)>, cx: &mut App) -> bool {
     let mut bound = std::mem::take(&mut cx.default_global::<Bound>().0);
     let (mut off, mut on) = (Vec::new(), Vec::new());
     for (id, accelerator) in want {
-        if id == "launcher.toggle" {
-            continue;
-        }
         let Some(known) = known(id) else {
             continue;
         };
@@ -210,14 +212,14 @@ impl Shell {
         if keymap.is_empty() {
             return;
         }
+        // Where nothing listens at all, Settings says so.
         if !self.store.link.private
-            && let Some(entry) = keymap.iter().find(|e| e.id == "launcher.toggle")
-            && !crate::launcher::bind(entry.accelerator.as_deref(), cx)
+            && let Some(name) = crate::launcher::warns(cx)
         {
-            self.notice(
-                "The system couldn’t use this shortcut. Choose another in Settings.",
-                cx,
+            let words = format!(
+                "The shortcut for {name} belongs to another program. Settings › Shortcuts says more."
             );
+            self.say_once(words.into(), zephium_ui::sign::Sign::Wrong, cx);
         }
         let changed = rebind(
             keymap.iter().filter_map(|e| {
@@ -250,6 +252,14 @@ impl Shell {
                 && matches!(self.place, crate::shell::Place::Open(_))
             {
                 self.voice_press(at, window, cx);
+            }
+            return;
+        }
+        // The page's own Escape, which it had no use for.
+        if id == PAGE_ESCAPE {
+            let in_front = self.open_page_id().or(self.board.borrow().in_use);
+            if in_front.is_some_and(|card| self.pages.borrow().owns_item(card, item)) {
+                self.command(Command::Escape, window, cx);
             }
             return;
         }
@@ -325,9 +335,9 @@ pub(in crate::shell) fn wire(el: Stateful<Div>, cx: &mut Context<Shell>) -> Stat
         s.new_note(String::new());
     }))
     .on_action(cx.listener(|s, _: &AskField, w, cx| s.ask_in_field(w, cx)))
-    .on_action(cx.listener(|s, _: &HardReload, _, _| {
+    .on_action(cx.listener(|s, _: &HardReload, w, cx| {
         if let Some(id) = s.open_page_id() {
-            s.pages.borrow_mut().hard_reload(id);
+            s.reload_page(id, true, w, cx);
         }
     }))
     .on_action(cx.listener(|s, _: &Inspector, _, _| {

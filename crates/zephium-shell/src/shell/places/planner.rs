@@ -13,12 +13,16 @@ use zephium_ui::parts::inline::{InputEvent, InputState, TextareaState};
 
 mod calendar;
 mod draw;
+mod gives;
 mod lines;
 mod menus;
 mod opened;
-pub(super) mod who;
+pub(in crate::shell) mod who;
 
 pub(super) use calendar::{hour_from_now, now};
+pub(super) use draw::page_mark;
+pub(crate) use draw::{facts, stand, understood};
+pub(crate) use lines::{day, Group as Days};
 use lines::{Group, Line};
 pub(in crate::shell) use menus::TaskMenu;
 pub(super) use menus::{planner_month, week_letters};
@@ -92,6 +96,8 @@ impl Shell {
 
 pub(super) struct Tick {
     scope: p::Scope,
+    base: p::Revision,
+    change: Change,
     ids: Vec<ResourceId>,
     _delay: gpui::Task<()>,
 }
@@ -103,6 +109,8 @@ pub(super) struct Planner {
     board: bool,
     /// They do now.
     on_board: bool,
+    /// What is about to go to an agent, until the person says so.
+    pub(in crate::shell) giving: Option<gives::Giving>,
     board_scroll: gpui::ScrollHandle,
     lines: Vec<Line>,
     /// Groups that are not as they start: open, or folded.
@@ -199,6 +207,15 @@ impl Shell {
 }
 
 impl Planner {
+    #[cfg(all(debug_assertions, feature = "check-app"))]
+    pub(super) fn task_open(&self) -> bool {
+        self.editor.is_some()
+    }
+
+    pub(super) fn task_opened(&self) -> Option<ResourceId> {
+        self.editor.as_ref().map(|e| e.task.id)
+    }
+
     pub(super) fn read(&mut self, text: &str, today: Date) -> Written {
         if self.command.is_some() {
             return words::parse(text, today, week_start(), None);
@@ -1230,6 +1247,37 @@ impl Shell {
         }
     }
 
+    /// Take delayed ticks and the edits queued behind an outstanding receipt.
+    /// The window can go away before either the timer or next frame runs.
+    pub(in crate::shell) fn finish_tasks(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Option<Vec<(p::Revision, Edit)>> {
+        self.fold_task(cx);
+        let scope = self.store.scope().0;
+        let sending = std::mem::take(&mut self.places.sending);
+        let ticks = std::mem::take(&mut self.places.ticks);
+        if self.places.planner.editor.is_some()
+            || (!sending.waiting.is_empty() && sending.scope != Some(scope))
+            || ticks.iter().any(|tick| tick.scope != scope)
+        {
+            return None;
+        }
+        let queued = sending
+            .waiting
+            .into_iter()
+            .map(|(base, edit, _)| (base, edit));
+        let delayed = ticks
+            .into_iter()
+            .map(|tick| (tick.base, Edit::Change(tick.ids, tick.change)));
+        Some(
+            queued
+                .chain(delayed)
+                .map(|(base, edit)| (base.max(sending.last), edit))
+                .collect(),
+        )
+    }
+
     pub(in crate::shell) fn tick_task(
         &mut self,
         id: ResourceId,
@@ -1281,18 +1329,19 @@ impl Shell {
                 };
                 let tick = s.places.ticks.remove(i);
                 if s.store.scope().0 == scope {
-                    let change = if done {
-                        Change::Reopen
-                    } else {
-                        Change::Complete
-                    };
-                    s.send_plan(base, Edit::Change(tick.ids, change), None, cx);
+                    s.send_plan(tick.base, Edit::Change(tick.ids, tick.change), None, cx);
                 }
                 cx.notify();
             });
         });
         self.places.ticks.push(Tick {
             scope,
+            base,
+            change: if done {
+                Change::Reopen
+            } else {
+                Change::Complete
+            },
             ids,
             _delay: delay,
         });
@@ -1475,20 +1524,48 @@ impl Shell {
         if self.store.link.private {
             return self.notice("Tasks stay out of private pages", cx);
         }
+        self.add_voice_tasks(std::iter::once(words), cx)
+    }
+    pub(in crate::shell) fn add_voice_tasks<'a>(
+        &mut self,
+        words: impl Iterator<Item = &'a str>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.store.link.private {
+            return;
+        }
         let today = self.today();
         let mut plan = Planner::default();
-        let parsed = plan.read(words, today);
-        if parsed.title.is_empty() || parsed.title.len() > 1024 || parsed.labels.len() > 32 {
-            return self.notice("Use a short title and at most 32 labels", cx);
+        let mut tasks = Vec::new();
+        for word in words {
+            let parsed = plan.read(word, today);
+            if tasks.len() >= 16
+                || parsed.title.is_empty()
+                || parsed.title.len() > 1024
+                || parsed.labels.len() > 32
+            {
+                return self.notice("Use a short title and at most 32 labels", cx);
+            }
+            tasks.push(plan.capture(parsed, today))
         }
-        let task = plan.capture(parsed, today);
+        let count = tasks.len();
+        if count == 0 {
+            return;
+        }
         let scope = self.store.scope().0;
         self.then(
-            Ask::Planner(self.store.state.revision, Edit::Add(vec![task], None)),
+            Ask::Planner(self.store.state.revision, Edit::Add(tasks, None)),
             move |s, done, _, cx| {
                 if s.store.scope().0 == scope && done.is_some() {
                     s.places.planner.key = None;
-                    s.confirmed("Task added", cx);
+                    s.confirmed(
+                        if count == 1 {
+                            "Task added"
+                        } else {
+                            "Tasks added"
+                        },
+                        cx,
+                    );
                 }
             },
         );
@@ -1533,7 +1610,7 @@ mod tests {
                 s.open_calendar(true, w, cx);
                 assert_eq!(s.places.open, Some(Panel::Time));
                 assert!(s.places.hands.time.line.is_none());
-                s.show_panel(Some(Panel::Needs), cx);
+                s.show_panel(Some(Panel::History), cx);
                 s.places_escape(w, cx);
                 assert_eq!(s.places.open, Some(Panel::Time));
                 s.places_escape(w, cx);

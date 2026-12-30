@@ -36,11 +36,21 @@ fn client(device: &IMMDevice) -> Result<IAudioClient2, Fault> {
     }
 }
 
+fn endpoint_id(device: &IMMDevice) -> Result<String, Fault> {
+    // SAFETY: GetId allocates a terminated string. Copy it before freeing it.
+    unsafe {
+        let id = device.GetId().map_err(fault)?;
+        let name = id.to_string();
+        CoTaskMemFree(Some(id.0.cast()));
+        name.map_err(|_| Fault::DeviceLost)
+    }
+}
+
 pub(super) fn run(link: &Arc<Link>) -> Result<(), Fault> {
     let _com = Com::enter()?;
     // SAFETY: all interfaces are created and released on this COM worker.
-    // Require an echo-cancelled communications endpoint and explicitly pair
-    // its reference with this render device.
+    // Pair the echo canceller of the communications endpoint with this render
+    // device. A device without one is left to the gate.
     unsafe {
         let devices: IMMDeviceEnumerator =
             CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).map_err(fault)?;
@@ -50,16 +60,17 @@ pub(super) fn run(link: &Arc<Link>) -> Result<(), Fault> {
         let speaker = devices
             .GetDefaultAudioEndpoint(eRender, eCommunications)
             .map_err(|_| Fault::Playback)?;
+        let chosen = (endpoint_id(&mic)?, endpoint_id(&speaker)?);
+        let mut checked = Instant::now();
         let input = client(&mic)?;
         let output = client(&speaker)?;
         let capture: IAudioCaptureClient = input.GetService().map_err(fault)?;
         let render: IAudioRenderClient = output.GetService().map_err(fault)?;
-        let aec: IAcousticEchoCancellationControl =
-            input.GetService().map_err(|_| Fault::Unsupported)?;
-        let id = speaker.GetId().map_err(fault)?;
-        let set = aec.SetEchoCancellationRenderEndpoint(id);
-        CoTaskMemFree(Some(id.0.cast()));
-        set.map_err(fault)?;
+        if let Ok(aec) = input.GetService::<IAcousticEchoCancellationControl>() {
+            let id = speaker.GetId().map_err(fault)?;
+            let _ = aec.SetEchoCancellationRenderEndpoint(id);
+            CoTaskMemFree(Some(id.0.cast()));
+        }
         if !link.active() {
             return Ok(());
         }
@@ -70,12 +81,27 @@ pub(super) fn run(link: &Arc<Link>) -> Result<(), Fault> {
         output.Start().map_err(fault)?;
         input.Start().map_err(fault)?;
         while link.active() {
+            if checked.elapsed() >= Duration::from_millis(250) {
+                checked = Instant::now();
+                let now = |flow| {
+                    devices
+                        .GetDefaultAudioEndpoint(flow, eCommunications)
+                        .map_err(fault)
+                        .and_then(|d| endpoint_id(&d))
+                };
+                if !matches!((now(eCapture), now(eRender)), (Ok(a), Ok(b)) if (&a, &b) == (&chosen.0, &chosen.1))
+                {
+                    link.moved();
+                    return Ok(());
+                }
+            }
             if !drain(
                 &capture,
                 |samples| encoder.push(samples, &link.input),
                 &mut scratch,
             ) {
-                return Err(Fault::DeviceLost);
+                link.moved();
+                return Ok(());
             }
             let mut out = link.output.lock().map_err(|_| Fault::Playback)?;
             if generation != out.generation {
@@ -84,7 +110,10 @@ pub(super) fn run(link: &Arc<Link>) -> Result<(), Fault> {
                 output.Start().map_err(fault)?;
                 generation = out.generation;
             }
-            let padding = output.GetCurrentPadding().map_err(fault)?;
+            let Ok(padding) = output.GetCurrentPadding() else {
+                link.moved();
+                return Ok(());
+            };
             out.played = out.submitted.saturating_sub(padding as usize);
             let count = out
                 .queue

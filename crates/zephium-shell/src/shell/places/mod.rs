@@ -51,7 +51,7 @@ pub(super) async fn load<T, F: Future<Output = Result<T, crate::model::Error>>>(
 
 pub(super) mod bell;
 mod bookmarks;
-pub(super) mod books;
+pub(crate) mod books;
 mod downloads;
 pub(super) mod everyday;
 pub(super) mod extensions;
@@ -59,16 +59,16 @@ mod halt;
 pub(in crate::shell) mod hands;
 mod history;
 mod hours;
-pub(super) mod keyboard;
-pub(super) mod keys;
+pub(crate) mod keyboard;
+pub(crate) mod keys;
 mod lexicon;
-mod library;
+pub(super) mod library;
 mod needs;
 mod passwords;
 pub(super) mod people;
 mod person;
 mod plan;
-pub(super) mod planner;
+pub(crate) mod planner;
 pub(super) mod settings;
 mod settings_owned;
 mod start;
@@ -78,12 +78,12 @@ mod system;
 mod tasks;
 
 #[cfg(target_os = "macos")]
-fn week_start() -> u8 {
+pub(crate) fn week_start() -> u8 {
     ((objc2_foundation::NSCalendar::currentCalendar().firstWeekday() + 5) % 7) as u8
 }
 
 #[cfg(windows)]
-fn week_start() -> u8 {
+pub(crate) fn week_start() -> u8 {
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn GetLocaleInfoEx(locale: *const u16, kind: u32, data: *mut u16, count: i32) -> i32;
@@ -110,7 +110,6 @@ pub use words::Written;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Panel {
-    Needs,
     Tasks,
     Notes,
     Time,
@@ -270,6 +269,11 @@ pub struct PlacesState {
 }
 
 impl PlacesState {
+    #[cfg(all(debug_assertions, feature = "check-app"))]
+    pub(super) fn task_open(&self) -> bool {
+        self.planner.task_open()
+    }
+
     fn move_to(&mut self, panel: Option<Panel>, cx: &Context<Shell>) {
         if let Some(old) = self.open {
             if At::of(old) == At::Middle {
@@ -396,9 +400,6 @@ impl Shell {
         if let Some(panel) = panel {
             self.card_gives(panel, cx);
             self.read_line(At::of(panel), cx);
-        }
-        if panel == Some(Panel::Needs) {
-            self.quiet_bell(cx);
         }
         self.everyday_turned(panel, cx);
         cx.notify();
@@ -690,7 +691,6 @@ impl Shell {
             _ if self.store.link.private && panel != Panel::Downloads => {
                 self.render_not_here(panel, wide, cx)
             }
-            Panel::Needs => self.render_bell(width, side, window, cx),
             Panel::Tasks => self.render_tasks(width, side, window, cx),
             Panel::Notes => self.render_books(width, side, window, cx),
             Panel::Time => self.render_hours(width, side, window, cx),
@@ -916,14 +916,25 @@ impl Shell {
     }
 }
 
-/// Something a button does to the shell.
-fn act(
-    cx: &Context<Shell>,
-    f: impl Fn(&mut Shell, &mut Window, &mut Context<Shell>) + 'static,
+/// Something a button does to who draws it.
+fn act<T: 'static>(
+    cx: &Context<T>,
+    f: impl Fn(&mut T, &mut Window, &mut Context<T>) + 'static,
 ) -> impl Fn(&mut Window, &mut gpui::App) + 'static {
-    let shell = cx.entity().downgrade();
+    let this = cx.weak_entity();
     move |window, cx| {
-        let _ = shell.update(cx, |this, cx| f(this, window, cx));
+        let _ = this.update(cx, |this, cx| f(this, window, cx));
+    }
+}
+
+/// [`act`] for what opens at a point.
+fn act_at(
+    cx: &Context<Shell>,
+    f: impl Fn(&mut Shell, gpui::Point<gpui::Pixels>, &mut Window, &mut Context<Shell>) + 'static,
+) -> impl Fn(gpui::Point<gpui::Pixels>, &mut Window, &mut gpui::App) + 'static {
+    let shell = cx.entity().downgrade();
+    move |at, window, cx| {
+        let _ = shell.update(cx, |this, cx| f(this, at, window, cx));
     }
 }
 

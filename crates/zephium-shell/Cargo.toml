@@ -22,7 +22,7 @@ check-app = [
     "zephium-page-surface/check-app",
     "zephium-host/watch-check", "zephium-host/migration-check",
     "zephium-search/check-pages",
-    "gpui/test-support", "gpui_platform/test-support", "dep:block2",
+    "gpui/test-support", "gpui_platform/test-support",
     "zephium-host/notice-check",
 ]
 
@@ -45,8 +45,10 @@ zephium-ui.workspace = true
 zephium-canvas.workspace = true
 zephium-canvas-model.workspace = true
 zephium-core.workspace = true
+zephium-find.workspace = true
 zephium-host.workspace = true
 zephium-search.workspace = true
+zephium-system.workspace = true
 zephium-page-surface.workspace = true
 raw-window-handle.workspace = true
 tokio.workspace = true
@@ -60,7 +62,7 @@ anyhow = "1"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-block2 = { version = "0.6", optional = true }
+block2 = "0.6"
 mach2 = { version = "0.8.1", optional = true }
 objc2 = "0.6"
 objc2-app-kit = "0.3"
@@ -85,3 +87,7 @@ name = "canvas-cost"
 path = "src/canvas_cost.rs"
 required-features = ["measure"]
 test = false
+
+[[example]]
+name = "launcher"
+required-features = ["measure"]

@@ -22,12 +22,16 @@ use super::Shell;
 use crate::model::{CanvasBounds, CardId};
 
 mod after;
+pub(super) use after::in_words;
+mod hands;
 mod layer;
 mod parts;
 mod pictures;
 pub(super) mod read;
+pub(in crate::shell) mod road;
 mod run;
 mod sheet;
+mod small;
 mod stands;
 mod work;
 mod world;
@@ -37,8 +41,10 @@ pub use layer::AnswerLayer;
 pub(in crate::shell) use layer::TURN;
 pub use read::{short, shown};
 pub use run::{Now, Remedy, RunIntent, RunView, Running};
-pub(in crate::shell) use stands::{stands_as, BROAD as WIDE};
+pub(in crate::shell) use stands::comes::{belongs, subjects, Seats};
+pub(in crate::shell) use stands::stands_as;
 pub use world::{Listing, Twofold};
+pub(in crate::shell) use written::{told_parts, Stretch};
 
 /// A citation: the place of a source in [`AnswerView::sources`], from 1.
 pub type Cite = u16;
@@ -192,8 +198,12 @@ pub struct AnswerView {
     pub sources: Vec<Source>,
     /// What the run is making next, while it works.
     pub next: Option<SharedString>,
+    /// What they replied to it. It stands as it was until it is written anew.
+    pub said: Option<SharedString>,
     /// How it stands on the canvas, where it is more than a page.
     pub stands: Option<Arc<zephium_host::cards::runs::Layout>>,
+    /// The way there, where what they want takes more than the answer.
+    pub road: Option<Arc<road::RoadView>>,
 }
 
 impl Block {
@@ -203,8 +213,74 @@ impl Block {
 }
 
 impl AnswerView {
+    /// Whether there is something in it to look at, and not only to read.
+    pub(in crate::shell) fn has_to_be_seen(&self) -> bool {
+        use zephium_host::cards::runs::{Section as S, Stands};
+        let stands = self.stands.as_ref().is_some_and(|l| match &l.stands {
+            Stands::Choice { .. } | Stands::Days { .. } | Stands::Idea { .. } => true,
+            Stands::Work { shows, .. } => !shows.is_empty(),
+            Stands::Note { parts, .. } | Stands::Parts(parts) => {
+                parts.iter().any(|part| part.picture > 0)
+            }
+            _ => false,
+        });
+        let seen = |block: &Block| match &block.part {
+            Part::Text { .. }
+            | Part::Excerpt { .. }
+            | Part::Control { .. }
+            | Part::Letter { .. } => false,
+            Part::Written(words) => !matches!(
+                words,
+                S::Title { .. }
+                    | S::Heading { .. }
+                    | S::Text { .. }
+                    | S::List { .. }
+                    | S::Turned { .. }
+                    | S::Waits { .. }
+                    | S::Parts { .. }
+                    | S::Quote { .. }
+                    | S::Code { .. }
+                    | S::Note { .. }
+                    | S::Next { .. }
+            ),
+            _ => true,
+        };
+        stands || self.blocks.iter().any(seen)
+    }
+
+    /// Whether it asks them something at its end.
+    pub(in crate::shell) fn asks_back(&self) -> bool {
+        self.stands.as_ref().is_some_and(|s| s.asks.is_some())
+    }
+
     fn source(&self, n: Cite) -> Option<&Source> {
         self.sources.get(usize::from(n).checked_sub(1)?)
+    }
+
+    /// The name of this page, where its site alone would not tell it from
+    /// another page the answer rests on.
+    fn apart(&self, n: Cite) -> SharedString {
+        let Some(one) = self.source(n) else {
+            return SharedString::default();
+        };
+        let alike: Vec<&Source> = (self.sources.iter())
+            .filter(|s| s.site == one.site && s.url != one.url)
+            .collect();
+        if alike.is_empty() {
+            return SharedString::default();
+        }
+        let title = one.title.trim();
+        if !title.is_empty() && alike.iter().all(|s| s.title.trim() != title) {
+            return title.to_owned().into();
+        }
+        // Two pages under one title differ in where they are. Only the path
+        // is said: what follows it may be long, or theirs.
+        let path = one.url.as_deref().and_then(|url| {
+            let (_, rest) = url.split_once("://")?;
+            let (_, path) = rest.split_once('/')?;
+            path.split(['?', '#']).next()
+        });
+        path.unwrap_or_default().to_owned().into()
     }
 
     /// How many pages it was read from, however often each was read.
@@ -273,7 +349,7 @@ pub fn quantity(n: f64, unit: &str) -> String {
     }
 }
 
-fn grouped(n: u64) -> String {
+pub(super) fn grouped(n: u64) -> String {
     let digits = n.to_string();
     let mut out = String::new();
     for (i, c) in digits.chars().enumerate() {
@@ -323,6 +399,8 @@ pub enum AnswerIntent {
     OpenSource(CardId),
     /// The finished answer came before the person.
     Seen,
+    /// What they said to what it asked while it works.
+    Said(String),
     /// Show everything a search found.
     Search(CardId),
     Result(CardId, String),
@@ -349,6 +427,10 @@ pub enum AnswerIntent {
     },
     /// Keep these words as a card of their own.
     Keep(String),
+    /// Something of it is changed by hand.
+    Hand(CardId, zephium_host::cards::runs::Hand),
+    /// Something on the way there.
+    Road(CardId, road::OnRoad),
     /// Show this much of the canvas.
     Look(Rect),
     Run(RunIntent),
@@ -367,10 +449,17 @@ impl AnswerIntent {
 
 pub use zephium_host::cards::runs::Fate;
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct Hit {
     pub url: String,
     pub open: Option<AnswerIntent>,
+    /// The card it is open in, on the canvas.
+    pub card: Option<CardId>,
+    /// Which of the things that are looked for it is about.
+    pub thread: usize,
+    /// What the search said of it, before it is read.
+    pub says: SharedString,
+    /// What was taken from it.
     pub found: SharedString,
     pub title: SharedString,
     pub site: SharedString,
@@ -380,16 +469,38 @@ pub struct Hit {
     pub fate: Fate,
 }
 
+impl Hit {
+    /// What it is known by, before its address is settled too.
+    pub fn id(&self) -> String {
+        (self.card).map_or_else(|| self.url.clone(), |card| card.to_string())
+    }
+}
+
+#[derive(Clone)]
+pub struct Early {
+    pub words: SharedString,
+    pub url: String,
+    pub title: SharedString,
+}
+
 /// What was asked, and the lines of work that came out of it.
 pub struct QuestionCard {
     pub hits: Vec<Hit>,
+    /// What a page says outright, while it is still made sure of.
+    pub early: Option<Early>,
+    /// Which way it leans so far, and why.
+    pub leans: Option<SharedString>,
+    /// What it asks them while it goes on.
+    pub asks: Option<SharedString>,
+    /// What is looked for, each in a search of its own.
+    pub threads: Vec<SharedString>,
     /// Pages the run opened on the canvas, by their addresses.
     pub pages: Vec<(CardId, Option<String>)>,
+    /// The one it is at now.
+    pub shows: Option<CardId>,
     pub at: Point,
     pub words: SharedString,
     pub plan: Vec<SharedString>,
-    /// What there is already, for a run that did not finish.
-    pub kept: SharedString,
     pub done: bool,
 }
 

@@ -13,6 +13,8 @@ use zephium_core::work::model::*;
 enum Replay {
     Complete,
     Talk,
+    /// Answers in lumps, and never comes to the end of what `ENDLESS` asks.
+    Lumps,
     Pause,
     LeaveAtPermission,
 }
@@ -21,6 +23,16 @@ enum Replay {
 const USE_SECOND: usize = 9;
 const RESOLUTION: &str = "The body has a resolution of 33 MP [1].";
 const PAGE: &str = "# Take the A7C II\n\nIts 33 MP leave more to crop than the 24 MP of the A7 III [1][2]. It costs 2199 USD, the other 1499 USD.\n\n| Body | Price | Resolution |\n|---|---|---|\n| **A7C II** [1] | 2199 USD | 33 MP |\n| A7 III [2] | 1499 USD | 24 MP |\n";
+
+pub const ENDLESS: &str = "And with rain?";
+const LUMPS: &str = "# Take Park Güell first\n\nIt lies in the open and the children can run between the terraces, while the two houses are seen in a queue and on stairs [1]. A morning is enough for it.\n\nGo to the Sagrada Família afterwards only if they are not tired yet: from outside it costs nothing and takes a quarter of an hour [3].\n";
+
+const TABLE: &str = "| Orchard; Vineyard; Hedge | Work in a year | When |\n|---|---|---|\n| Orchard [1] | Pruning and picking | Winter and autumn |\n| Vineyard [2] | Pruning, tying and picking | All year |\n| Hedge [3] | Trimming | Early summer |\n\nHow much it takes depends on how large each of them is.\n";
+
+const FENCE: &str =
+    "A hedge is a living barrier of shrubs or trees; a fence is built, of wood, metal or wire.\n";
+const PLANTS: &str =
+    "Three to five for each metre. Small ones stand closer, large ones further apart.\n";
 
 pub const LEFT: [&str; 2] = ["$201", "$901"];
 /// With a budget of 1600.
@@ -36,7 +48,12 @@ impl WorkModelClient for Script {
         events: &'a (dyn Fn(WorkModelEvent) + Send + Sync),
     ) -> WorkModelFuture<'a> {
         Box::pin(async move {
-            let i = self.0.fetch_add(1, Ordering::SeqCst);
+            // The first look at what was found is beside the conversation.
+            let looks = request.tools.is_empty() && request.max_output_tokens <= 256;
+            let i = match looks {
+                true => 0,
+                false => self.0.fetch_add(1, Ordering::SeqCst),
+            };
             let end = |assistant| {
                 Ok(WorkModelOutcome {
                     stop: WorkModelStop::EndTurn,
@@ -44,10 +61,47 @@ impl WorkModelClient for Script {
                     assistant,
                 })
             };
+            if looks {
+                return end(vec![WorkModelPart::Text("{}".into())]);
+            }
             let say = |words: &str| {
                 events(WorkModelEvent::Text(words.into()));
                 end(vec![WorkModelPart::Text(words.into())])
             };
+            if self.1 == Replay::Lumps {
+                let mut said = String::new();
+                let asks = |words: &str| {
+                    request.messages.iter().any(|m| match m {
+                        WorkModelMessage::User(parts) => (parts.iter())
+                            .any(|p| matches!(p, WorkModelPart::Text(t) if t.contains(words))),
+                        _ => false,
+                    })
+                };
+                let mut rest = if asks("make a small table") {
+                    TABLE
+                } else if asks("one metre of hedge") {
+                    PLANTS
+                } else if asks("a hedge and a fence") {
+                    FENCE
+                } else {
+                    LUMPS
+                };
+                let most = match asks(ENDLESS) {
+                    true => 5,
+                    false => usize::MAX,
+                };
+                for lump in 0..most {
+                    if rest.is_empty() {
+                        return end(vec![WorkModelPart::Text(said)]);
+                    }
+                    let to = rest.floor_char_boundary(24 + lump % 3 * 30);
+                    said.push_str(&rest[..to]);
+                    events(WorkModelEvent::Text(rest[..to].into()));
+                    rest = &rest[to..];
+                    tokio::time::sleep(Duration::from_millis(120 + lump as u64 % 4 * 90)).await;
+                }
+                return std::future::pending().await;
+            }
             let turn = match (self.1, i) {
                 (Replay::Pause, 4) => USE_SECOND,
                 (Replay::Pause, 5) => return std::future::pending().await,
@@ -251,10 +305,11 @@ pub async fn run(runs: Runs) -> Result<()> {
     }
 }
 
-/// What the budget leaves for a lens, with the first body and the second.
+/// What the budget leaves for a lens, with the first body and the second. The
+/// head takes the one that leaves less, so the table marks neither.
 pub fn left(outputs: &std::collections::BTreeMap<u16, w::Output>) -> Option<[&str; 2]> {
     match outputs.get(&3)? {
-        w::Output::Table(rows, _) => match rows.first()?.as_slice() {
+        w::Output::Table(rows, None) => match rows.first()?.as_slice() {
             [_, first, second] => Some([first, second]),
             _ => None,
         },
@@ -271,6 +326,8 @@ async fn compare(runs: Runs) -> Result<()> {
         beside: false,
         workspace: false,
         workflows: vec![],
+        before: vec![],
+        after: None,
     };
     let mut session = runs
         .launch(Ok((request, 0)), model(script.clone()), HashMap::new())
@@ -318,6 +375,9 @@ impl Scripted {
     pub fn talk(port: u16) -> Result<Self> {
         Self::on_port(port, Replay::Talk)
     }
+    pub fn lumps(port: u16) -> Result<Self> {
+        Self::on_port(port, Replay::Lumps)
+    }
     pub fn local(port: u16) -> Result<Self> {
         Self::on_port(port, Replay::Pause)
     }
@@ -328,9 +388,10 @@ impl Scripted {
         if port == 0 {
             return Err(Error::Invalid);
         }
-        page_reader::CAMERA_REPLAY
-            .set(port)
-            .map_err(|_| Error::Invalid)?;
+        // One process plays from one place, however often it plays.
+        if *page_reader::CAMERA_REPLAY.get_or_init(|| port) != port {
+            return Err(Error::Invalid);
+        }
         Ok(Self(Arc::new(Script(AtomicUsize::new(0), replay))))
     }
     pub fn calls(&self) -> usize {
@@ -353,7 +414,7 @@ impl Scripted {
         let input = resume.map_or(Ok(request), Err);
         Ok(runs
             .launch(
-                input.map(|request| (request, 0)),
+                input.map(|request| (request, 0)).map_err(|key| (key, None)),
                 model(self.0.clone()),
                 selected,
             )

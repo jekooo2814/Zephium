@@ -194,9 +194,17 @@ impl AnswerLayer {
                         this.focus_further(card, window, cx);
                     }
                 }))
-                .child("Ask further")
+                .child(self.further_says())
         };
         (field.into_any_element(), acts)
+    }
+
+    /// What it asked is answered here.
+    fn further_says(&self) -> &'static str {
+        match self.doc.as_ref().is_some_and(|(doc, _)| doc.asks_back()) {
+            true => "Your answer",
+            false => "Ask further",
+        }
     }
 
     /// Asks on about one thing of it.
@@ -234,7 +242,8 @@ impl AnswerLayer {
                 state.clone()
             }
             None => {
-                let state = cx.new(|cx| InputState::new(window, cx).placeholder("Ask further"));
+                let says = self.further_says();
+                let state = cx.new(|cx| InputState::new(window, cx).placeholder(says));
                 let sub = cx.subscribe_in(&state, window, |this, state, e, window, cx| {
                     if matches!(e, InputEvent::PressEnter { .. }) {
                         this.submit_further(state, window, cx);
@@ -387,9 +396,13 @@ impl AnswerView {
 
     /// The whole answer in words, for a note.
     pub(in crate::shell) fn kept(&self) -> String {
-        let parts: Vec<String> = self.blocks.iter().filter_map(|b| b.part.kept()).collect();
-        parts.join("\n\n")
+        in_words(&self.blocks)
     }
+}
+
+pub(in crate::shell) fn in_words(blocks: &[super::Block]) -> String {
+    let parts: Vec<String> = blocks.iter().filter_map(|b| b.part.kept()).collect();
+    parts.join("\n\n")
 }
 
 /// What was asked, without what an earlier question added to it.

@@ -21,7 +21,10 @@ impl<H: Capture> Check<'_, H> {
     }
 
     pub(super) async fn everyday_places(&mut self) -> Result<()> {
+        self.update(|s, _, cx| s.split_panel(Panel::Tasks, cx))?;
         self.update(|s, _, cx| s.show_panel(Some(Panel::Notes), cx))?;
+        self.pause(500).await;
+        self.update(|s, w, cx| s.start_note("", w, cx))?;
         ensure!(
             self.wait("blank notebook", |s| s.places.shows_text(""))
                 .await?

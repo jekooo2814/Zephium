@@ -404,8 +404,11 @@ impl EngineHost {
         #[cfg(target_os = "windows")]
         for (id, view) in &self.views {
             if stage.has_view(*id) || tabs.contains(id) {
-                view.download_surface_intent
-                    .store(region.is_some() && tabs.contains(id), Ordering::Release);
+                let shown = region.is_some() && tabs.contains(id);
+                let was_shown = view.download_surface_intent.swap(shown, Ordering::AcqRel);
+                if shown && !was_shown && view.tracks.allowed() {
+                    super::panels::resume(&view.tracks);
+                }
             }
         }
         for id in &tabs {
@@ -646,6 +649,29 @@ impl EngineHost {
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 impl EngineHost {
+    // A prompt can take focus from the page. Follow its current stage,
+    // since the construction parent may now belong to another window.
+    pub(super) fn permission_owner_is_focused(&self, item: ItemId) -> bool {
+        self.stages.iter().any(|(window, stage)| {
+            if !stage.contains_item(item) || !stage.has_view(item) || !stage.wants_visible(item) {
+                return false;
+            }
+            #[cfg(target_os = "macos")]
+            {
+                self.parent_for(*window).is_some()
+                    && crate::platform::imp::permission_owner_is_focused(stage)
+            }
+            #[cfg(target_os = "windows")]
+            {
+                self.parent_for(*window)
+                    .and_then(win32_parent)
+                    .is_some_and(|hwnd| {
+                        crate::platform::imp::permission_window_is_foreground(hwnd.0 as isize)
+                    })
+            }
+        })
+    }
+
     /// `None` for a window already released: a late layout for it must not
     /// build a stage in the main window instead.
     fn parent_for(&self, window: WindowId) -> Option<&ParentHandle> {
@@ -707,6 +733,9 @@ impl EngineHost {
                 use wry::WebViewExtWindows;
                 let main = win32_parent(&self.parent);
                 for id in stage.attached_items() {
+                    if let Some(view) = self.views.get(&id) {
+                        view.tracks.leave();
+                    }
                     stage.remove_view(id);
                     if let (Some(view), Some(main)) = (self.views.get(&id), main) {
                         let _ = view.set_visible(false);

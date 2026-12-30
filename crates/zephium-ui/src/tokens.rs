@@ -78,12 +78,12 @@ colours! {
     Fills {
         quiet, quiet_hover, quiet_pressed, quiet_on, slip, card, plate,
         rest, hover, pressed, on,
-        paper, groove, slab, slab_hover, slab_off, slab_on,
+        paper, groove, slab, slab_hover, slab_bare, slab_bare_hover, slab_off, slab_on,
     }
     /// The main button: the strongest thing in its place, in ink.
     MainFill { top, bottom, hover_top, hover_bottom, pressed, }
     /// The sidebar's own pieces while they lie on it.
-    Raised { tile, tile_hover, tile_pressed, slip, }
+    Raised { tile, tile_hover, tile_pressed, tile_on, slip, }
     /// What a person can be told by. The order is kept with each profile.
     People {
         ink, graphite, blue, slate, heather, rose, brick, clay, amber, fern, teal,
@@ -157,6 +157,19 @@ pub struct Status {
     pub bad: Tint,
 }
 
+/// What tells the parts of written code apart. Quiet on purpose: code is
+/// read, and most of it is words.
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CodeInks {
+    #[serde(deserialize_with = "colour")]
+    pub word: Hsla,
+    #[serde(deserialize_with = "colour")]
+    pub string: Hsla,
+    #[serde(deserialize_with = "colour")]
+    pub value: Hsla,
+}
+
 /// How an edge takes the light, as opacities of its two inks.
 #[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -182,6 +195,8 @@ pub struct Edges {
     pub sheet: EdgeStrength,
     pub level: EdgeStrength,
     pub sunken: EdgeStrength,
+    /// The field, which has to stand off the canvas it hangs in.
+    pub field: EdgeStrength,
     pub hover_gain: f32,
     pub panel_gain: f32,
     pub window_gain: f32,
@@ -203,6 +218,7 @@ pub struct Casts {
     pub slab: [Cast; 1],
     pub control: [Cast; 2],
     pub card: [Cast; 2],
+    pub field: [Cast; 2],
     pub overlay: [Cast; 2],
 }
 
@@ -238,16 +254,21 @@ pub struct Look {
     pub accent: Tint,
     /// What falls from the sky, and nothing else.
     pub water: Tint,
+    pub code: CodeInks,
     /// The ring around what the keyboard is on.
     #[serde(deserialize_with = "colour")]
     pub focus: Hsla,
     /// Behind words that are marked.
     #[serde(deserialize_with = "colour")]
     pub marked: Hsla,
+    /// Behind words taken from a page, as they are marked on the page itself.
+    #[serde(deserialize_with = "colour")]
+    pub taken: Hsla,
     pub status: Status,
     pub raised: Raised,
     pub shadow: Casts,
     pub sidebar_cover: f32,
+    pub launcher_cover: f32,
     pub buttons: Buttons,
     pub sidebar_pieces: Pieces,
     pub chosen_row: Pieces,
@@ -291,11 +312,38 @@ impl Look {
     /// The same look where the system has no blurred desktop to offer.
     pub fn solid(mut self) -> Self {
         self.sidebar_cover = 1.;
+        self.launcher_cover = 1.;
         self
     }
 
     pub fn is_dark(&self) -> bool {
         self.mode == Mode::Dark
+    }
+
+    /// The keyboard's ring, for a shape that can only restyle itself. It lies
+    /// just inside the edge: a shadow cast outwards fills a shape that has no
+    /// fill of its own. Where a child can stand, `material::focus_ring` sets
+    /// the ring off the shape instead.
+    pub fn focus_shadow(&self) -> Vec<BoxShadow> {
+        vec![BoxShadow {
+            color: self.focus,
+            offset: point(px(0.), px(0.)),
+            blur_radius: px(0.),
+            spread_radius: line::focus(),
+            inset: true,
+        }]
+    }
+
+    /// The same ring cast outwards, for a shape whose fill or picture would
+    /// hide one inside its edge.
+    pub fn focus_halo(&self) -> Vec<BoxShadow> {
+        vec![BoxShadow {
+            color: self.focus,
+            offset: point(px(0.), px(0.)),
+            blur_radius: px(0.),
+            spread_radius: line::focus(),
+            inset: false,
+        }]
     }
 
     /// An empty check has only its edge to be seen by.
@@ -342,6 +390,7 @@ impl Look {
             Depth::Slab => &self.shadow.slab,
             Depth::Control => &self.shadow.control,
             Depth::Card => &self.shadow.card,
+            Depth::Field => &self.shadow.field,
             Depth::Overlay => &self.shadow.overlay,
         };
         let shadows = casts.iter().map(|cast| BoxShadow {
@@ -363,6 +412,8 @@ pub enum Depth {
     Slab,
     Control,
     Card,
+    /// The field at rest.
+    Field,
     Overlay,
 }
 
@@ -453,6 +504,17 @@ impl Number for Duration {
         } else {
             Err("a time has to be at least 1")
         }
+    }
+}
+
+impl<T: Number> Number for (T, T, T) {
+    type Written = (T::Written, T::Written, T::Written);
+    fn read(written: Self::Written) -> Result<Self, &'static str> {
+        Ok((
+            T::read(written.0)?,
+            T::read(written.1)?,
+            T::read(written.2)?,
+        ))
     }
 }
 
@@ -594,8 +656,13 @@ numbers! {
         reading: Step,
         title: Step,
         heading: Step,
+        large: Step,
         display: Step,
         lead: Step,
+        typed: Step,
+        called: Step,
+        about: Step,
+        figure: Step,
         family: &'static str,
     }
     space: Spaces {
@@ -616,6 +683,9 @@ numbers! {
         card: Pixels,
         well: Pixels,
         window: Pixels,
+        launcher: Pixels,
+        launcher_row: Pixels,
+        field_turn: Pixels,
     } + {
         pub fn inner(outer: Pixels, inset: Pixels) -> Pixels {
             (outer - inset).max(gpui::px(2.))
@@ -638,10 +708,16 @@ numbers! {
         table_row: Pixels,
         menu_row: Pixels,
         menu_tall: Pixels,
+        menu_about: Pixels,
         menu_pad: Pixels,
+        menu_slop: Pixels,
+    named_room: Pixels,
         menu_choices: Pixels,
         menu_wide: Pixels,
+        menu_max: Pixels,
         peek: Pixels,
+        notices: Pixels,
+        notices_high: Pixels,
         indent: Pixels,
         pad_s: (Pixels, Pixels),
         pad_m: (Pixels, Pixels),
@@ -685,10 +761,29 @@ numbers! {
         place: Pixels,
         ask: Pixels,
         face: Pixels,
-        field_closed: Pixels,
         field_open: Pixels,
         field_bar: Pixels,
+        field_narrow: Pixels,
+        field_piece: (Pixels, Pixels),
+        field_alone: Pixels,
+        field_sources: Pixels,
         glance: Pixels,
+        launcher: Pixels,
+        launcher_line: Pixels,
+        launcher_gap: Pixels,
+        launcher_piece: Pixels,
+        launcher_air: (Pixels, Pixels, Pixels),
+        launcher_edge: Pixels,
+        launcher_words: Pixels,
+        launcher_face: (Pixels, Pixels),
+        launcher_beside: Pixels,
+        launcher_row: Pixels,
+        launcher_lead: Pixels,
+        launcher_icon: Pixels,
+        launcher_mark: Pixels,
+        launcher_app: Pixels,
+        launcher_day: (Pixels, Pixels),
+        launcher_key: Pixels,
         thinking: Pixels,
         grid: Pixels,
         drag: Pixels,
@@ -719,6 +814,8 @@ numbers! {
         menu_light: f32,
         menu_next: Duration,
         fresh: Duration,
+        settles: Duration,
+        pen: Duration,
         takes_long: Duration,
         peek: Duration,
         near: Duration,
@@ -728,6 +825,7 @@ numbers! {
         card_stays: Duration,
         warm: Duration,
         cool: Duration,
+        rise: Duration,
         fold: Duration,
         lift: Duration,
         lift_by: f32,
@@ -768,6 +866,7 @@ numbers! {
     opacity: Opacities {
         disabled: f32,
         busy_words: f32,
+        on_picture: f32,
     }
 }
 
@@ -835,9 +934,14 @@ pub fn shade(hue: f32, saturation: f32, lightness: f32) -> Hsla {
     gpui::hsla(hue.min(0.999), saturation, lightness, 1.)
 }
 
+/// A colour met in a picture.
+pub fn met([r, g, b]: [u8; 3]) -> Hsla {
+    gpui::rgb(u32::from_be_bytes([0, r, g, b])).into()
+}
+
 /// Where a colour is on the wheel.
 pub fn hue_of([r, g, b]: [u8; 3]) -> f32 {
-    Hsla::from(gpui::rgb(u32::from_be_bytes([0, r, g, b]))).h
+    met([r, g, b]).h
 }
 
 pub(crate) fn accent_colour(

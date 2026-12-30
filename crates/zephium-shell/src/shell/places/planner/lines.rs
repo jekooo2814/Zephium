@@ -10,7 +10,7 @@ pub(super) const STATES: [(p::TaskState, &str); 4] = [
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum Group {
+pub(crate) enum Group {
     Doing,
     Waiting,
     Overdue,
@@ -36,7 +36,7 @@ pub(super) enum Line {
 }
 
 /// The day a task is about: when it is planned, or when it has to be done.
-pub(super) fn day(t: &p::TaskSummary) -> Option<Date> {
+pub(crate) fn day(t: &p::TaskSummary) -> Option<Date> {
     t.due.into_iter().chain(t.deadline).min()
 }
 
@@ -76,7 +76,18 @@ impl Group {
         })
     }
 
-    fn rank(&self, projects: Option<&p::TaskProject>) -> (u8, i32) {
+    /// Among all there are, whatever list they are in.
+    pub(crate) fn by_day(t: &p::TaskSummary, today: Date) -> Self {
+        match day(t) {
+            _ if works(t) || t.state == p::TaskState::NeedsYou => Self::Doing,
+            Some(d) if d < today => Self::Overdue,
+            Some(d) => Self::Day(d),
+            None if t.someday => Self::Someday,
+            None => Self::Open,
+        }
+    }
+
+    pub(crate) fn rank(&self, projects: Option<&p::TaskProject>) -> (u8, i32) {
         match self {
             Self::Doing => (0, 0),
             Self::Waiting => (1, 0),
@@ -105,7 +116,7 @@ impl Group {
         !matches!(self, Self::Day(_) | Self::Heading(None))
     }
 
-    pub(super) fn name(&self, today: Date) -> String {
+    pub(crate) fn name(&self, today: Date) -> String {
         match self {
             Self::Doing => "Now".into(),
             Self::Waiting => "Waiting".into(),
@@ -172,7 +183,14 @@ pub(super) fn lay(plan: &Planner, today: Date) -> Vec<Line> {
         let open = group
             .as_ref()
             .is_none_or(|g| g.starts_open() != plan.turned.contains(g));
-        if let Some(group) = group.filter(|g| *g != Group::Heading(None)) {
+        // Under the name of the day its own tasks need no other name.
+        let said = plan.list == List::Today && lines.is_empty();
+        let named = |g: &Group| match g {
+            Group::Heading(None) => false,
+            Group::Day(d) => !(said && *d == today),
+            _ => true,
+        };
+        if let Some(group) = group.filter(named) {
             lines.push(Line::Head { group, count, open });
         }
         if open {
@@ -249,6 +267,11 @@ mod tests {
         assert_eq!(
             say(&plan),
             "Now 2: 5 7 Overdue 1: 4 Today 1: 3 Later 1: Done 2: ."
+        );
+        plan.turned = vec![Group::Later];
+        assert_eq!(
+            say(&plan),
+            "Now 2: 5 7 Overdue 1: 4 Today 1: 3 Later 1: 2 Done 2: ."
         );
         plan.turned = vec![Group::Done, Group::Overdue];
         assert_eq!(
