@@ -286,6 +286,7 @@ impl EngineHost {
         #[cfg(target_os = "windows")]
         if let (Some(profile), Some(mut view)) = (profile, removed) {
             // End painting even if a download keeps the controller alive.
+            view.tracks.leave();
             view.results_capture.take();
             let view = if let Some(downloads) = &self.downloads {
                 match downloads.retain_closed_view(view) {
@@ -298,7 +299,20 @@ impl EngineHost {
             } else {
                 view
             };
+            #[cfg(all(debug_assertions, feature = "check-app"))]
+            let tracing = self
+                .browser_processes
+                .get(&profile)
+                .is_some_and(|process| crate::erasure_check::recorded_browser(process.id()));
+            #[cfg(all(debug_assertions, feature = "check-app"))]
+            if tracing {
+                crate::erasure_check::step("close called");
+            }
             let (debt, policy_cleanup_failed) = view.close_explicit();
+            #[cfg(all(debug_assertions, feature = "check-app"))]
+            if tracing {
+                crate::erasure_check::step("close returned");
+            }
             if policy_cleanup_failed {
                 self.fail_content_policy_retirement();
             }
@@ -353,6 +367,13 @@ impl EngineHost {
     ) {
         self.shutdown_common();
         self.retry_windows_cleanup_debts(3);
+        // A failed constructor can return before the last runtime child exits.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        for (profile, (browser, environment)) in self.failed_starts.drain() {
+            if browser.finish(&environment, deadline) {
+                self.construction_unproven.remove(&profile);
+            }
+        }
 
         let mut provenance_valid = self.unverifiable_browser_processes.is_empty()
             && self.construction_unproven.is_empty()
@@ -515,7 +536,9 @@ impl EngineHost {
         #[cfg(target_os = "macos")]
         self.macos_ephemeral_data_stores.clear();
         #[cfg(target_os = "macos")]
-        self.scriptlets.end_private();
+        if !self.scriptlets.end_private() {
+            self.native_resource_accounting_failed = true;
+        }
         #[cfg(all(target_os = "macos", feature = "agentic-browser"))]
         self.anonymous_work_stores.clear();
         #[cfg(all(target_os = "windows", feature = "agentic-browser"))]

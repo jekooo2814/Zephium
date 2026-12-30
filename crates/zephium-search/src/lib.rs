@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 //! One search per owner. Poll sources on the host's runtime and drop the
 //! future on cancellation. Only the folded representation is for storage.
+mod added;
 pub mod answers;
 pub mod calculation;
 mod contract;
@@ -8,7 +9,10 @@ mod field;
 pub mod formula;
 pub mod hours;
 mod instant;
-pub use instant::{answer_at, currency_query, instant, InstantAnswer, Quick, Rates};
+pub use instant::{
+    answer_at, currency_query, instant, is_sum, money, neighbours, write_figures_as, InstantAnswer,
+    Quick, Rates,
+};
 mod catalog;
 mod person;
 mod pictures;
@@ -25,6 +29,7 @@ pub use watching::*;
 pub use words::{asked, search_name};
 pub use zephium_map::Wall;
 
+pub use added::{Extra, Offers};
 pub use contract::*;
 pub use field::*;
 pub use person::Person;
@@ -53,6 +58,9 @@ pub enum Error {
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
+
+/// How something is done, as a page tells it.
+pub use zephium_map::doc::steps;
 
 /// Plain title for pages read through any transport.
 pub use zephium_public_fetch::page_title;

@@ -1097,7 +1097,7 @@ fn render(
             act(&mut cx, &|s, w, cx| {
                 s.pretend_watch(rows.clone(), name == "sheet", w, cx);
                 if matches!(name, "found" | "many") {
-                    s.show_panel(Some(places::Panel::Needs), cx);
+                    s.show_bell(cx);
                 }
             })?;
         }
@@ -1124,7 +1124,7 @@ fn render(
                 }
             }
         }
-        #[cfg(debug_assertions)]
+        #[cfg(all(debug_assertions, feature = "check-app"))]
         Shot::Talk(n) => {
             let id = first.ok_or_else(|| anyhow::anyhow!("missing article"))?;
             act(&mut cx, &|s, w, cx| s.show_page(id, w, cx))?;
@@ -1134,20 +1134,12 @@ fn render(
             }
             act(&mut cx, &|s, w, cx| {
                 const QUOTE: &str = "After the great earthquake of 1755 much of the lower town was rebuilt on a regular grid, which still shapes its streets today.";
-                let mut about = zephium_host::page_tools::About::default();
-                if n == 2 {
-                    about.marked = Some(QUOTE.into());
-                    about.questions = &[
-                        "What does this passage mean?",
-                        "How does it fit the rest of the page?",
-                    ];
-                } else {
-                    about.questions = &[
-                        "What’s the main point?",
-                        "What evidence supports it?",
-                        "What’s left unanswered?",
-                    ];
-                }
+                let about = zephium_host::page_tools::About {
+                    readable: true,
+                    kind: Some(zephium_host::page_tools::PageKind::Article),
+                    marked: (n == 2).then(|| QUOTE.into()),
+                    ..Default::default()
+                };
                 let answer = matches!(n, 1 | 3).then(|| {
                     let part = answer::Part::Text {
                         title: "".into(),
@@ -1166,7 +1158,9 @@ fn render(
                         picture: None,
                     };
                     let view = answer::AnswerView {
+                        said: None,
                         stands: None,
+                        road: None,
                         card: id,
                         asked: "Why does the lower town have such straight streets?".into(),
                         next: None,
@@ -1178,8 +1172,8 @@ fn render(
                 s.pretend_talk(about, answer, w, cx);
             })?;
         }
-        #[cfg(not(debug_assertions))]
-        Shot::Talk(_) => anyhow::bail!("Talk shots require a debug build"),
+        #[cfg(not(all(debug_assertions, feature = "check-app")))]
+        Shot::Talk(_) => anyhow::bail!("Talk shots require a debug build with check-app"),
         Shot::Open if restored => {}
         Shot::Open | Shot::HiddenOpen => {
             if shot == Shot::HiddenOpen {
@@ -2047,13 +2041,10 @@ fn render(
                 if shot == Shot::Needs(0) {
                     s.stop_before(Some(stop_view(1)), cx);
                 }
-                s.show_panel(
-                    Some(match shot {
-                        Shot::Needs(_) => places::Panel::Needs,
-                        _ => places::Panel::Knows,
-                    }),
-                    cx,
-                );
+                match shot {
+                    Shot::Needs(_) => s.show_bell(cx),
+                    _ => s.show_panel(Some(places::Panel::Knows), cx),
+                }
                 if shot == Shot::Knows(1) {
                     s.correct_fact(1.into(), w, cx);
                 }
@@ -2395,11 +2386,7 @@ impl Replay {
                 let card = self.cards.values().next().copied().unwrap_or(1.into());
                 (3, 0, Now::NeedsPage(card))
             }
-            Moment::Stopped => (
-                4,
-                0,
-                Now::Stopped("Read 4 pages; nothing written yet".into()),
-            ),
+            Moment::Stopped => (4, 0, Now::Stopped("Stopped after 4 pages".into())),
             Moment::Failed => (
                 5,
                 0,
@@ -2925,7 +2912,10 @@ fn stop_view(k: u8) -> flow::StopView {
         step: step.into(),
         site: site.into(),
         kind,
+        page: None,
+        why: None,
         target: target.map(Into::into),
+        cost: None,
         always: None,
     }
 }
@@ -3062,7 +3052,9 @@ fn espresso_answer(
         ))))
     };
     answer::AnswerView {
+        said: None,
         stands: None,
+        road: None,
         card: 0.into(),
         asked: s("Which espresso machine should I get for under $300?"),
         blocks,

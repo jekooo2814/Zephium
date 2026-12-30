@@ -24,7 +24,7 @@ fn observed(s: &Shell) -> String {
         )
     });
     let panel = t.map(|t| (t.changed, t.citation.get(), t.keep.get()));
-    let about = tools.about.as_ref().map(|a| (a.questions.len(), a.failure));
+    let about = tools.about.as_ref().map(|a| (a.readable, a.failure));
     let run = a.projected.as_ref().map(|r| {
         (
             r.state,
@@ -104,15 +104,18 @@ impl<H: Capture> Check<'_, H> {
         }
     }
 
-    /// Goes over the answer with the pointer, line by line as an eye does,
-    /// until it is on the mark of the page. A mark stands within the words.
+    /// Goes over the last answer with the pointer, from its buttons upwards,
+    /// until it is on the mark of the page. A mark stands within the words,
+    /// and those of earlier answers stand above.
     fn citation(&mut self) -> Result<gpui::Point<gpui::Pixels>> {
         let keep = self
             .update(|s, _, _| s.front.talk.as_ref()?.keep.get())?
             .context("answer")?;
         let right = self.cx.update(|w, _| w.viewport_size().width)?;
-        let mut at = gpui::point(keep.x, size::field_bar() + space::s8());
-        while at.y < keep.y {
+        self.update(|s, _, cx| s.dialogue.update(cx, |d, _| d.cited.set(None)))?;
+        let top = size::field_bar() + space::s8();
+        let mut at = gpui::point(keep.x, keep.y);
+        while at.y > top {
             self.cx.update(|w, cx| {
                 w.dispatch_event(
                     PlatformInput::MouseMove(gpui::MouseMoveEvent {
@@ -130,7 +133,7 @@ impl<H: Capture> Check<'_, H> {
             // Closer steps than a mark is wide or high.
             at.x += space::s6();
             if at.x >= right {
-                at = gpui::point(keep.x, at.y + space::s6());
+                at = gpui::point(keep.x, at.y - space::s6());
             }
         }
         anyhow::bail!("no mark of the page in the answer")
@@ -149,6 +152,15 @@ impl<H: Capture> Check<'_, H> {
             )
             .context("moving the camera page before hover")?;
         self.scroll_at(id, 500).await?;
+        // The answer is whole a frame before its buttons are drawn.
+        self.talk_step("answer drawn", "the buttons under the answer", |s| {
+            s.front
+                .talk
+                .as_ref()
+                .is_some_and(|t| t.keep.get().is_some())
+        })
+        .await?;
+        self.picture("talk-answered", Some(id)).await?;
         let at = self.citation()?;
         println!("SEEN the mark of the page at {at:?}");
         self.talk_step("passage lit", "hover matched the passage", |s| {
@@ -220,13 +232,12 @@ impl<H: Capture> Check<'_, H> {
         .await?;
         self.talk_step(
             "local questions",
-            "price and comparison questions without another model call",
+            "what one asks of a shop without another model call",
             |s| {
                 s.front.talk.is_some()
                     && script.calls() == before
                     && s.front.tools.about.as_ref().is_some_and(|a| {
-                        a.questions.iter().any(|q| q.contains("cost"))
-                            && a.questions.iter().any(|q| q.contains("compare"))
+                        a.kind == Some(zephium_host::page_tools::PageKind::Product)
                     })
             },
         )
@@ -336,11 +347,7 @@ impl<H: Capture> Check<'_, H> {
             |s| {
                 s.front.tools.epoch != epoch
                     && s.front.talk.as_ref().is_some_and(|t| t.changed)
-                    && s.front
-                        .tools
-                        .about
-                        .as_ref()
-                        .is_some_and(|a| !a.questions.is_empty())
+                    && s.front.tools.about.as_ref().is_some_and(|a| a.readable)
             },
         )
         .await?;
@@ -354,10 +361,12 @@ impl<H: Capture> Check<'_, H> {
             "page thread restored",
             "both camera answers and Keep button",
             |s| {
-                s.front
-                    .talk
-                    .as_ref()
-                    .is_some_and(|t| t.keep.get().is_some())
+                // While it slides, a press is nobody's.
+                !s.tools.aside.moving()
+                    && s.front
+                        .talk
+                        .as_ref()
+                        .is_some_and(|t| t.keep.get().is_some())
                     && [FIRST, SECOND].iter().all(|words| {
                         s.run_cards().values().any(|c| {
                             let CardKind::AgentSession(run) = c.kind else {

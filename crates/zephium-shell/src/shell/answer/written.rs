@@ -2,7 +2,9 @@
 //! words, so that the eye never leaves its edge.
 
 use gpui::prelude::FluentBuilder as _;
-use zephium_host::cards::runs::{spoken, Item, Section, Span, Style, Wait, Words};
+use zephium_host::cards::runs::{
+    spoken, Chapter, Item, Section, Span, Spot, Stands, Style, Wait, Words,
+};
 use zephium_ui::parts::answer::{
     self as look, Act, Cited, Course, Hears, Lines, Mark, Onward, Prose, Quote, Run, Shelf, Shot,
     Snippet, Strip, Thing, Trace, Way,
@@ -11,6 +13,7 @@ use zephium_ui::parts::found::{self, Still, Whose};
 use zephium_ui::sign::Sign;
 use zephium_ui::tokens::{space, text, Step};
 
+use super::hands::Where;
 use super::layer::{AnswerLayer, Sight};
 use super::parts::{capital, empty};
 use super::*;
@@ -19,12 +22,20 @@ use super::*;
 pub(super) const MEASURE: f32 = 616.;
 /// This few letters are read at one glance, and are set for it.
 const GLANCE: usize = 90;
+/// In a column no wider than this a head is no headline.
+const NARROW: f32 = 480.;
 
 impl Block {
     /// Whether it is part of a written page.
     pub(in crate::shell) fn written(&self) -> bool {
         section(self).is_some()
     }
+}
+
+/// The block these words are the whole of.
+pub(super) fn of_block(doc: &AnswerView, words: &[Span]) -> Option<u16> {
+    let is = |b: &&Block| matches!(section(b), Some(Section::Text { words: w }) if w == words);
+    doc.blocks.iter().find(is).map(|b| b.id)
 }
 
 fn section(block: &Block) -> Option<&Section> {
@@ -72,8 +83,23 @@ enum Voice {
 
 impl AnswerView {
     /// Whether it is written as a page, and not made of parts.
-    pub(super) fn written(&self) -> bool {
+    pub(in crate::shell) fn written(&self) -> bool {
         self.blocks.iter().any(Block::written)
+    }
+
+    /// The page's own words that a mark of it carries.
+    pub(in crate::shell) fn own_words(&self, n: Cite) -> Option<&str> {
+        let told = self.stands.iter().flat_map(|layout| &layout.words);
+        let sections = self.blocks.iter().filter_map(section);
+        let written = sections.flat_map(|section| match section {
+            Section::Text { words } | Section::Turned { words } => std::slice::from_ref(words),
+            Section::List { items, .. } => items,
+            _ => &[],
+        });
+        told.chain(written).flatten().find_map(|span| match span {
+            Span::Says { page, words } if *page == n => Some(words.as_str()),
+            _ => None,
+        })
     }
 
     /// What could be asked next, in the words of the answer.
@@ -86,7 +112,7 @@ impl AnswerView {
     }
 
     /// The page's own title.
-    pub(super) fn title_of(&self) -> Option<SharedString> {
+    pub(in crate::shell) fn title_of(&self) -> Option<SharedString> {
         self.blocks.iter().find_map(|b| match section(b)? {
             Section::Title { text } => Some(text.clone().into()),
             _ => None,
@@ -94,11 +120,78 @@ impl AnswerView {
     }
 
     /// What it says first.
-    pub(super) fn opening(&self) -> Option<SharedString> {
+    pub(in crate::shell) fn opening(&self) -> Option<SharedString> {
         self.blocks.iter().find_map(|b| match section(b)? {
             Section::Text { words } => Some(spoken(words).into()),
             _ => None,
         })
+    }
+}
+
+/// Blocks that stand as one: where they begin, and how many they are.
+pub(in crate::shell) type Stretch = (usize, usize);
+
+/// What of a written page stands below one another.
+fn stretches(doc: &AnswerView) -> Vec<Stretch> {
+    let mut out: Vec<Stretch> = vec![];
+    for (i, block) in doc.blocks.iter().enumerate() {
+        if matches!(section(block), Some(Section::Next { .. })) {
+            continue;
+        }
+        match out.last_mut() {
+            Some((at, many)) if *at + *many == i && shows(block) && shows(&doc.blocks[*at]) => {
+                *many += 1;
+            }
+            _ => out.push((i, 1)),
+        }
+    }
+    out
+}
+
+/// What of an answer is told line by line where it is told in a conversation,
+/// and whether something follows that stands as one thing.
+pub(in crate::shell) fn told_parts(doc: &AnswerView) -> (Vec<Stretch>, bool) {
+    if !doc.written() {
+        return (vec![], true);
+    }
+    let all = stretches(doc);
+    let Some(layout) = &doc.stands else {
+        return (all, false);
+    };
+    match layout.stands {
+        Stands::Page | Stands::Said if doc.road.is_none() => return (all, false),
+        // Their head is a part of what they show.
+        Stands::Work { .. } | Stands::Fact(_) => return (vec![], true),
+        _ => {}
+    }
+    let of = |part: &Stretch| section(&doc.blocks[part.0]);
+    let says = |s: &Section| matches!(s, Section::Title { .. } | Section::Text { .. });
+    let lead: Vec<Stretch> = (all.into_iter())
+        .take_while(|part| of(part).is_some_and(says))
+        .collect();
+    let words = |part: &&Stretch| matches!(of(part), Some(Section::Text { .. }));
+    // What is said further below would be left out.
+    match lead.iter().filter(words).count() == layout.words.len() {
+        true => (lead, true),
+        false => (vec![], true),
+    }
+}
+
+/// How the block at `at` is said. A few words that are the whole answer are
+/// read before anything.
+fn voice(doc: &AnswerView, at: usize) -> Voice {
+    let next = |b: &&Block| !matches!(section(b), Some(Section::Next { .. }));
+    let titled = doc.title_of().is_some();
+    let text = |b: &&Block| matches!(section(b), Some(Section::Text { .. }));
+    let first = doc.blocks.iter().filter(next).position(|b| text(&b));
+    let opens = first.is_some_and(|i| i <= usize::from(titled));
+    let letters: usize = (doc.blocks.iter().filter(next))
+        .map(|b| b.part.letters())
+        .sum();
+    match opens && doc.blocks.iter().position(|b| text(&b)) == Some(at) {
+        true if !titled && letters <= GLANCE => Voice::Glance,
+        true if titled || letters <= 320 => Voice::Opens,
+        _ => Voice::Goes,
     }
 }
 
@@ -110,8 +203,9 @@ pub(super) fn cites(section: &Section) -> Vec<Cite> {
         | Section::Heading { .. }
         | Section::Video { .. }
         | Section::Code { .. }
+        | Section::Note { .. }
         | Section::Next { .. } => vec![],
-        Section::Text { words } => of(words),
+        Section::Text { words } | Section::Turned { words } => of(words),
         Section::List { items, .. } => items.iter().flat_map(of).collect(),
         Section::Facts { items } => items.iter().flat_map(|i| of(&i.value)).collect(),
         Section::Grid { rows, heads, .. } => rows
@@ -133,6 +227,10 @@ pub(super) fn cites(section: &Section) -> Vec<Cite> {
             let stops = stops.flat_map(|s| of(&s.why).into_iter().chain([s.page]));
             let notes = days.iter().flat_map(|d| of(&d.note));
             stops.chain(notes).collect()
+        }
+        Section::Parts { parts } => {
+            let own = |p: &Chapter| of(&p.words).into_iter().chain([p.picture]);
+            parts.iter().flat_map(own).collect()
         }
         Section::Costs { costs } => costs.items.iter().map(|i| i.page).collect(),
         Section::Pictures { items } => items.iter().map(|f| f.source).collect(),
@@ -159,7 +257,7 @@ fn opening(section: &Section) -> Vec<Item> {
 pub(super) fn letters(section: &Section) -> usize {
     match section {
         Section::Title { text } | Section::Heading { text } => text.chars().count(),
-        Section::Text { words } => spoken(words).chars().count(),
+        Section::Text { words } | Section::Turned { words } => spoken(words).chars().count(),
         Section::List { items, .. } => items.iter().map(|w| spoken(w).chars().count()).sum(),
         _ => 0,
     }
@@ -171,7 +269,7 @@ pub(super) fn high(section: &Section) -> f32 {
     match section {
         Section::Title { text } => (text.chars().count() as f32 / 46.).ceil().max(1.) * 28.,
         Section::Heading { .. } | Section::Next { .. } => 26.,
-        Section::Text { .. } => lines(letters(section)),
+        Section::Text { .. } | Section::Turned { .. } => lines(letters(section)),
         Section::List { items, .. } => {
             let each = items.iter().map(|w| lines(spoken(w).chars().count()) + 8.);
             each.sum()
@@ -181,6 +279,10 @@ pub(super) fn high(section: &Section) -> f32 {
         Section::Items { items } => items.len() as f32 * 60.,
         Section::Waits { items } => items.len() as f32 * 60.,
         Section::Days { days } => days.iter().map(|d| 40. + d.stops.len() as f32 * 44.).sum(),
+        Section::Parts { parts } => {
+            let each = |p: &Chapter| 48. + lines(spoken(&p.words).chars().count());
+            parts.iter().map(each).sum()
+        }
         Section::Costs { .. } => 52.,
         Section::Pictures { .. } | Section::Video { .. } => 250.,
         Section::Chart { points, course, .. } => match course {
@@ -189,6 +291,14 @@ pub(super) fn high(section: &Section) -> f32 {
         },
         Section::Quote { text, .. } => lines(text.chars().count()) + 20.,
         Section::Code { text, .. } => 50. + text.lines().count() as f32 * 18.,
+        Section::Note { text, .. } => {
+            let each = |line: &str| lines(line.chars().count()) + 12.;
+            40. + text
+                .lines()
+                .filter(|l| !l.is_empty())
+                .map(each)
+                .sum::<f32>()
+        }
     }
 }
 
@@ -208,7 +318,7 @@ pub(super) fn face(section: &Section) -> Option<Cite> {
 pub(super) fn kept(section: &Section) -> Option<String> {
     let lines: Vec<String> = match section {
         Section::Title { text } | Section::Heading { text } => vec![text.clone()],
-        Section::Text { words } => vec![spoken(words)],
+        Section::Text { words } | Section::Turned { words } => vec![spoken(words)],
         Section::List { style, items } => items
             .iter()
             .enumerate()
@@ -255,6 +365,13 @@ pub(super) fn kept(section: &Section) -> Option<String> {
             }
             lines
         }
+        Section::Parts { parts } => parts
+            .iter()
+            .map(|part| {
+                let head = format!("{}  {}", part.at, part.name);
+                format!("{}\n{}", head.trim(), spoken(&part.words))
+            })
+            .collect(),
         Section::Costs { costs } => {
             let each = costs.items.iter();
             let each = each.map(|i| format!("{}: {}", i.name, costs.say(i.value)));
@@ -268,6 +385,7 @@ pub(super) fn kept(section: &Section) -> Option<String> {
             .collect(),
         Section::Quote { text, .. } => vec![format!("“{text}”")],
         Section::Code { text, .. } => vec![text.clone()],
+        Section::Note { title, text } => vec![title.clone(), text.clone()],
         Section::Pictures { .. } | Section::Next { .. } => return None,
     };
     (!lines.is_empty()).then(|| lines.join("\n"))
@@ -319,11 +437,13 @@ impl AnswerLayer {
                             source: *n,
                             site: source.site.clone(),
                             title: source.title.clone(),
+                            page: doc.apart(*n),
                             icon: self.tuned(&source.icon, &sight.look),
                             says: match span {
                                 Span::Says { words, .. } => Some(words.clone().into()),
                                 _ => None,
                             },
+                            shy: false,
                         })
                     }
                 })
@@ -342,44 +462,52 @@ impl AnswerLayer {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let s = sight.scale;
+        self.free = false;
         let mut page = div().flex().flex_col().w(s.at(room));
         if asked {
             let asked = zephium_host::cards::runs::regional(&super::after::first_line(&doc.asked));
             let asked = look::words(asked, text::small(), 2, sight.look.ink.tertiary, s);
             page = page.child(asked.pb(s.of(space::s6())));
         }
-        let next = |b: &&Block| !matches!(section(b), Some(Section::Next { .. }));
-        let blocks: Vec<&Block> = doc.blocks.iter().filter(next).collect();
-        let titled = doc.title_of().is_some();
-        let opening = blocks
-            .iter()
-            .position(|b| matches!(section(b), Some(Section::Text { .. })))
-            .filter(|i| *i <= usize::from(titled));
-        // A few words that are the whole answer are read before anything.
-        let letters: usize = blocks.iter().map(|b| b.part.letters()).sum();
-        let voice = |i: usize| match opening == Some(i) {
-            true if !titled && letters <= GLANCE => Voice::Glance,
-            true if titled || letters <= 320 => Voice::Opens,
-            _ => Voice::Goes,
-        };
-        let mut before: Option<&Block> = None;
-        let mut i = 0;
-        while let Some(block) = blocks.get(i) {
-            let same = blocks[i..].iter().take_while(|b| shows(b)).count();
-            let drawn = if same > 1 {
-                let list = blocks[i..i + same].iter().copied();
-                self.strip(doc, block.id, list, room, sight, cx)
-            } else {
-                self.piece(doc, block, room, voice(i), (sight, trace), live, cx)
-            };
-            i += same.max(1);
-            if let Some(drawn) = drawn {
-                let gap = before.map_or(gpui::px(0.), |b| between(b, block));
-                page = page.child(div().pt(s.of(gap)).child(drawn));
-                before = Some(block);
+        let mut before = None;
+        for part in stretches(doc) {
+            let at = (part, before, None);
+            if let Some(drawn) = self.stretch(doc, at, room, (sight, trace), live, cx) {
+                page = page.child(drawn);
+                before = Some(part.0);
             }
         }
         page.into_any_element()
+    }
+
+    /// One stretch of the page with the room before it, given the block that
+    /// stands before. `last` is what there is so far of its only block.
+    pub(super) fn stretch(
+        &mut self,
+        doc: &AnswerView,
+        ((at, many), before, last): (Stretch, Option<usize>, Option<&Block>),
+        room: f32,
+        (sight, trace): (&Sight, &Trace),
+        live: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let blocks = doc.blocks.get(at..at + many)?;
+        let drawn = if many > 1 {
+            let id = blocks[0].id;
+            self.strip(doc, id, blocks.iter(), (room, None), sight, cx)?
+        } else {
+            let block = last.unwrap_or(&blocks[0]);
+            // In a narrow column nothing is said louder than the rest.
+            let voice = match voice(doc, at) {
+                Voice::Glance | Voice::Opens if room < NARROW => Voice::Goes,
+                voice => voice,
+            };
+            self.piece(doc, block, room, voice, (sight, trace), live, cx)?
+        };
+        let before = before.and_then(|n| doc.blocks.get(n));
+        let gap = before.map_or(gpui::px(0.), |b| between(b, &blocks[0]));
+        let drawn = div().pt(sight.scale.of(gap)).child(drawn);
+        Some(drawn.into_any_element())
     }
 
     /// What is known of one thing, each with the page it is from. Short ones
@@ -509,46 +637,62 @@ impl AnswerLayer {
         };
         let drawn = match section {
             Section::Title { text: words } => {
-                look::words(words.clone(), text::heading(), 4, look.ink.primary, s)
-                    .into_any_element()
+                let step = match width < NARROW {
+                    true => text::title(),
+                    false => text::heading(),
+                };
+                look::words(words.clone(), step, 4, look.ink.primary, s).into_any_element()
             }
             Section::Heading { text: words } => {
-                look::words(words.clone(), heading(), 3, look.ink.primary, s).into_any_element()
+                let (step, ink) = (heading(), look.ink.primary);
+                let drawn = look::words(words.clone(), step, 3, ink, s);
+                let place = Where {
+                    block: id,
+                    at: Spot::All,
+                    words: words.clone(),
+                };
+                self.open_to(doc, place, drawn, (step, ink), sight, cx)
             }
-            Section::Text { words } => Prose {
-                id: format!("text-{id}").into(),
-                runs: self.runs(doc, words, sight),
-                step: match voice {
+            Section::Text { words } | Section::Turned { words } => {
+                let step = match voice {
                     Voice::Glance => Step {
                         weight: text::label().weight,
                         ..text::heading()
                     },
                     Voice::Opens => text::lead(),
                     Voice::Goes | Voice::After => text::reading(),
-                },
-                ink: match voice {
+                };
+                let ink = match voice {
                     Voice::After => look.ink.secondary,
                     _ => look.ink.primary,
-                },
-                lines: None,
-                trace: trace.clone(),
-                open: self.follows(cx),
-                scale: s,
+                };
+                let drawn = Prose {
+                    id: format!("text-{id}").into(),
+                    runs: self.runs(doc, words, sight),
+                    step,
+                    ink,
+                    lines: None,
+                    trace: trace.clone(),
+                    open: self.follows(cx),
+                    scale: s,
+                };
+                let place = Where {
+                    block: id,
+                    at: Spot::All,
+                    words: spoken(words),
+                };
+                self.open_to(doc, place, drawn, (step, ink), sight, cx)
             }
-            .into_any_element(),
             Section::List {
                 style: Style::Tasks,
                 items,
             } => self.tasks(doc, id, items, (sight, trace), live, cx),
             Section::List { style, items } => Lines {
-                id,
-                items: items.iter().map(|w| self.runs(doc, w, sight)).collect(),
+                items: self.lines_of(doc, id, items, (sight, trace), cx),
                 mark: match style {
                     Style::Steps => Mark::Step,
                     _ => Mark::Point,
                 },
-                trace: trace.clone(),
-                open: self.follows(cx),
                 scale: s,
             }
             .into_any_element(),
@@ -598,11 +742,12 @@ impl AnswerLayer {
             }
             .into_any_element(),
             Section::Days { days } => self.days_in((days, None), doc, width, (sight, trace), cx),
+            Section::Parts { parts } => self.parts_in(parts, doc, width, (sight, trace), cx),
             Section::Costs { costs } => {
                 self.days_in((&[], Some(costs)), doc, width, (sight, trace), cx)
             }
             Section::Pictures { .. } | Section::Video { .. } => {
-                self.strip(doc, id, std::iter::once(block), width, sight, cx)?
+                self.strip(doc, id, std::iter::once(block), (width, None), sight, cx)?
             }
             Section::Chart {
                 unit,
@@ -643,6 +788,7 @@ impl AnswerLayer {
                         })
                         .collect(),
                     unit: told.to_owned().into(),
+                    dense: false,
                     trace: trace.clone(),
                     scale: s,
                 }
@@ -674,12 +820,49 @@ impl AnswerLayer {
                 id,
                 language: language.clone().into(),
                 words: code.clone().into(),
+                wraps: false,
                 scale: s,
             }
             .into_any_element(),
+            Section::Note { title, text } => {
+                self.note_in((title, text), doc, width, (sight, trace), cx)
+            }
             Section::Next { .. } => return None,
         };
         Some(div().opacity(came).child(drawn).into_any_element())
+    }
+
+    /// The words of each line, which can be written over where they stand.
+    fn lines_of(
+        &self,
+        doc: &AnswerView,
+        id: u16,
+        items: &[Words],
+        (sight, trace): (&Sight, &Trace),
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let (step, ink) = (text::reading(), sight.look.ink.primary);
+        let mut lines = Vec::with_capacity(items.len());
+        for (i, words) in items.iter().enumerate() {
+            let drawn = Prose {
+                id: format!("line-{id}-{i}").into(),
+                runs: self.runs(doc, words, sight),
+                step,
+                ink,
+                lines: None,
+                trace: trace.clone(),
+                open: self.follows(cx),
+                scale: sight.scale,
+            };
+            let said = spoken(words);
+            let place = Where {
+                block: id,
+                at: Spot::One(said.clone()),
+                words: said,
+            };
+            lines.push(self.open_to(doc, place, drawn, (step, ink), sight, cx));
+        }
+        lines
     }
 
     /// A clock, a sum or a control that stands in the page.
@@ -727,11 +910,8 @@ impl AnswerLayer {
         let s = sight.scale;
         let made = self.made.contains(&id);
         let list = Lines {
-            id,
-            items: items.iter().map(|w| self.runs(doc, w, sight)).collect(),
+            items: self.lines_of(doc, id, items, (sight, trace), cx),
             mark: if made { Mark::Made } else { Mark::ToDo },
-            trace: trace.clone(),
-            open: self.follows(cx),
             scale: s,
         };
         let act = if made {
@@ -864,16 +1044,19 @@ impl AnswerLayer {
             trace: trace.clone(),
             scale: sight.scale,
         };
-        look::Living::grid(grid).into_any_element()
+        match look::Tight::fits(columns.len(), width) {
+            true => look::Tight(grid).into_any_element(),
+            false => look::Living::grid(grid).into_any_element(),
+        }
     }
 
     /// Pictures and films that follow each other stand side by side.
-    fn strip<'a>(
+    pub(super) fn strip<'a>(
         &mut self,
         doc: &AnswerView,
         id: u16,
         blocks: impl Iterator<Item = &'a Block>,
-        width: f32,
+        (width, across): (f32, Option<usize>),
         sight: &Sight,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
@@ -926,6 +1109,7 @@ impl AnswerLayer {
             Strip {
                 id,
                 shots,
+                across,
                 width,
                 scale: sight.scale,
             }

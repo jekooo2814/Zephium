@@ -43,6 +43,8 @@ pub use release_seed::{
     EmbeddedReleaseAsset, ReleaseCatalogSeed, ReleaseSeedAssetManifest, ReleaseSeedCompression,
     ReleaseSeedError, ReleaseSeedManifest,
 };
+#[cfg(feature = "official-https")]
+pub use zephium_blocker_update::use_proxy;
 pub use zephium_blocker_update::{LicensePolicy, UpdateLimits};
 
 const NORMAL_REFRESH_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
@@ -287,6 +289,10 @@ impl ManagedBlocker {
     /// Stop rebuildable compilation before the rest of the profile drains.
     pub fn stop_preparation(&self) {
         self.compiler.stop_preparation();
+        // A quit is not a crash. A list it leaves unfinished is compiled again.
+        if let Some(marker) = &self.compile_marker {
+            let _ = std::fs::remove_file(marker);
+        }
     }
 
     /// Starts a cache-backed compiler without a provisioned update repository.
@@ -659,6 +665,16 @@ impl ManagedBlocker {
             state.publish_shutdown();
         }
         state.snapshot
+    }
+
+    /// When the lists need upkeep again, as a Unix time. Every change of a list
+    /// also calls the change waker, so nothing has to look in between.
+    pub fn next_upkeep_unix(&self) -> Option<u64> {
+        let scheduled = self
+            .lock_updater()
+            .as_ref()
+            .and_then(CatalogUpdateWorker::next_refresh_unix);
+        self.lock_state().next_upkeep(scheduled, now_unix())
     }
 
     fn pages_allow_candidate(&self, manifest: [u8; 32], now: Instant) -> bool {
@@ -1168,7 +1184,52 @@ impl ManagedBlocker {
     }
 }
 
+/// While a list is being prepared, tried again or waits for a quiet moment.
+const BUSY_UPKEEP: u64 = 10;
+/// After a refresh that was due could not begin.
+const REFUSED_UPKEEP: u64 = 5 * 60;
+
 impl ServiceState {
+    fn next_upkeep(&self, scheduled: Option<u64>, now: u64) -> Option<u64> {
+        if self.terminal_failure.is_some() {
+            return None;
+        }
+        let parked = match self.transition.as_ref() {
+            Some(CatalogTransition::RepairRetryPending(identity, _)) => Some(identity.expires_unix),
+            _ => None,
+        };
+        let working = parked.is_none()
+            && (self.transition.is_some()
+                || self.pending.is_some()
+                || self.candidate.is_some()
+                || self.native_retry.is_some())
+            || matches!(
+                self.source_material_repair,
+                Some(SourceMaterialRepair::Requested(_) | SourceMaterialRepair::InFlight { .. })
+            )
+            || self
+                .observed_update
+                .as_ref()
+                .is_some_and(|u| matches!(u.status, UpdateStatus::Refreshing { .. }));
+        if working {
+            return Some(now + BUSY_UPKEEP);
+        }
+        let expires = self
+            .installed
+            .as_ref()
+            .map(|identity| identity.expires_unix)
+            .filter(|at| *at > now);
+        [
+            parked,
+            expires,
+            scheduled.or(self.next_automatic_refresh_unix),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+        .map(|at| if at > now { at } else { now + REFUSED_UPKEEP })
+    }
+
     fn candidate_identity(&self) -> Option<&CatalogIdentity> {
         self.candidate.as_ref()
     }
@@ -2016,18 +2077,19 @@ impl BlockerCompiler for ManagedBlocker {
                 None
             };
             let signal = Arc::clone(&self.source_material_signal);
+            let transitions = Arc::clone(&self.transitions);
             let profile_compiled = self
                 .startup_candidate_yield
                 .as_ref()
                 .filter(|_| config.enabled)
-                .map(|(_, compiled)| (Arc::clone(compiled), Arc::clone(&self.transitions)));
+                .map(|(_, compiled)| Arc::clone(compiled));
             self.compiler.compile(
                 profile,
                 generation,
                 config,
                 Box::new(move |outcome| {
                     // The first profile releases a waiting startup candidate.
-                    if let Some((compiled, transitions)) = profile_compiled
+                    if let Some(compiled) = profile_compiled
                         && !compiled.swap(true, Ordering::AcqRel)
                     {
                         transitions.wake();
@@ -2038,6 +2100,7 @@ impl BlockerCompiler for ManagedBlocker {
                     ) && let Some(identity) = installed
                     {
                         signal.report(identity);
+                        transitions.wake();
                     }
                     done(outcome);
                 }),
@@ -2096,14 +2159,9 @@ impl BlockerCompiler for ManagedBlocker {
                 })
                 .ok()
         });
+        // Once more, now that no upkeep can be writing the marker.
+        self.stop_preparation();
         let compiler_outcome = self.compiler.shutdown_until(deadline);
-        // A list still compiling or under WebKit's check did not crash the
-        // browser if the compiler stopped; one that never let it stop did.
-        if compiler_outcome == BlockerShutdownOutcome::Clean
-            && let Some(marker) = &self.compile_marker
-        {
-            let _ = std::fs::remove_file(marker);
-        }
         let updater_outcome = match updater_thread {
             Some(thread) => join_until(thread, deadline).flatten(),
             None => updater_slot.and_then(|slot| {
@@ -3702,6 +3760,72 @@ mod tests {
         assert!(!marker.exists());
     }
 
+    #[cfg(feature = "official-https")]
+    #[test]
+    fn a_quit_that_leaves_a_list_compiling_does_not_mark_it_as_crashed() {
+        // The cache wants a folder nobody else can write to. On Windows a
+        // checkout may lie where everybody can, the person's own never does.
+        let at = if cfg!(windows) {
+            std::env::temp_dir()
+        } else {
+            std::env::current_dir().unwrap()
+        };
+        let root = tempfile::tempdir_in(at).unwrap();
+        let mut current = identity(1, 1);
+        current.created_unix = now_unix();
+        current.expires_unix = now_unix() + 86400;
+        let (entered_tx, entered) = std::sync::mpsc::sync_channel(1);
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let held = Mutex::new(held);
+        // The system's compiler, which cannot be told to stop.
+        let cache = CompiledArtifactCacheConfig::new(root.path().join("compiled"))
+            .unwrap()
+            .compiling_elsewhere(Arc::new(move |_| {
+                let _ = entered_tx.send(());
+                let _ = held.lock().unwrap().recv();
+                false
+            }));
+        let mut service = ManagedBlocker::with_release_seed(
+            ReleaseCatalogSeed {
+                identity: current,
+                catalog: PolicyCatalog::authenticated(
+                    [1; 32],
+                    StaticPolicyCatalog::new(vec![zephium_blocker::PolicySource::new(
+                        zephium_blocker::SourceId::new("test").unwrap(),
+                        zephium_blocker::SourceFormat::Standard,
+                        Arc::from("||ads.example.invalid^"),
+                    )])
+                    .unwrap(),
+                ),
+            },
+            cache,
+        )
+        .unwrap();
+        let marker = root.path().join(COMPILE_MARKER);
+        Arc::get_mut(&mut service).unwrap().compile_marker = Some(marker.clone());
+        let (done, compiled) = std::sync::mpsc::sync_channel(1);
+        assert_eq!(
+            service.compile(
+                zephium_core::ids::ProfileId::from(1),
+                zephium_core::blocker::ContentPolicyGeneration::new(1).unwrap(),
+                zephium_core::blocker::BlockerConfig { enabled: true },
+                Box::new(move |_| done.send(()).unwrap()),
+            ),
+            BlockerDispatch::Scheduled
+        );
+        entered.recv_timeout(CANDIDATE_COMPILED).unwrap();
+        std::fs::write(&marker, hex_digest(&[2; 32])).unwrap();
+        assert_eq!(
+            service.shutdown_until(Instant::now() + Duration::from_millis(100)),
+            BlockerShutdownOutcome::Unclean
+        );
+        assert!(!marker.exists());
+        drop(release);
+        compiled.recv_timeout(CANDIDATE_COMPILED).unwrap();
+        // The worker drops the compiler as it ends, before `root` goes.
+        assert!(entered.recv_timeout(CANDIDATE_COMPILED).is_err());
+    }
+
     #[test]
     fn native_preflight_owns_candidate_completion_and_queue_refusal_is_bounded() {
         use zephium_blocker::{PolicySource, SourceFormat, SourceId};
@@ -3778,6 +3902,31 @@ mod tests {
             service.shutdown_until(Instant::now() + Duration::from_secs(2)),
             BlockerShutdownOutcome::Clean
         );
+    }
+
+    #[test]
+    fn upkeep_waits_for_the_next_refresh_and_stays_close_while_a_list_is_prepared() {
+        let mut state = state_with_installed(identity(1, 1));
+        state.next_automatic_refresh_unix = None;
+        assert_eq!(state.next_upkeep(Some(5_000), 1_000), Some(5_000));
+        // The end of what is installed comes first, and only once.
+        assert_eq!(state.next_upkeep(Some(500_000), 1_000), Some(100_000));
+        assert_eq!(state.next_upkeep(Some(500_000), 100_000), Some(500_000));
+        assert_eq!(
+            state.next_upkeep(Some(900), 1_000),
+            Some(1_000 + REFUSED_UPKEEP)
+        );
+        state.transition = Some(CatalogTransition::Preparing(identity(2, 2)));
+        assert_eq!(
+            state.next_upkeep(Some(5_000), 1_000),
+            Some(1_000 + BUSY_UPKEEP)
+        );
+        // Waiting for the person to try again is no reason to look.
+        state.transition = Some(CatalogTransition::RepairRetryPending(
+            identity(2, 2),
+            FailureKind::Catalog,
+        ));
+        assert_eq!(state.next_upkeep(Some(5_000), 1_000), Some(5_000));
     }
 
     #[test]
