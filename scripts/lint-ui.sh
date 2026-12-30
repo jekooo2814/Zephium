@@ -12,7 +12,7 @@ import sys
 
 # Match calls, including ones split across lines, without counting examples in
 # comments, quoted text or raw strings. Keep line numbers for diagnostics.
-tokens = re.compile(r'''//[^\n]*|/\*|r(?P<hash>\#*)".*?"(?P=hash)|"(?:\\.|[^"\\])*"|'[{}"]' ''', re.S | re.X)
+tokens = re.compile(r'''//[^\n]*|/\*|r(?P<hash>\#*)".*?"(?P=hash)|"(?:\\.|[^"\\])*"|'(?:[{}"]|\\")' ''', re.S | re.X)
 block_edges = re.compile(r"/\*|\*/")
 
 

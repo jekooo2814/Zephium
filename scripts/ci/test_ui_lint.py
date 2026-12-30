@@ -17,7 +17,7 @@ class UiLint(unittest.TestCase):
             (scripts / "lint-ui.baseline").touch()
             source = root / "crates/zephium-ui/src/example.rs"
             source.parent.mkdir(parents=True)
-            source.write_text('''fn example() {
+            source.write_text(r'''fn example() {
     let _ = r#"/* px(8) */"#;
     /* outer /* inner */ px(10);
        mod platform { */
@@ -25,6 +25,9 @@ class UiLint(unittest.TestCase):
     hex("ff0000"); // preserve quoted arguments
     px( // size
         14);
+    let quote = '\"';
+    px(16);
+    let other = '\"';
 }
 ''', encoding="utf-8")
             result = subprocess.run(["sh", "scripts/lint-ui.sh"], cwd=root,
@@ -34,6 +37,7 @@ class UiLint(unittest.TestCase):
                 "crates/zephium-ui/src/example.rs:5: new raw value px(12)",
                 'crates/zephium-ui/src/example.rs:6: new raw value hex("ff0000")',
                 "crates/zephium-ui/src/example.rs:7: new raw value px(14)",
+                "crates/zephium-ui/src/example.rs:10: new raw value px(16)",
             ])
             (scripts / "lint-ui.baseline").write_text(
                 "1 crates/zephium-ui/src/example.rs px(12)\n", encoding="utf-8")
