@@ -8,6 +8,12 @@ workflows=false
 while IFS= read -r path; do
   [[ -z "${path}" ]] && continue
   case "${path}" in
+    # Release tests read these files outside the packaging and workflow trees.
+    .github/RELEASE.md) workflows=true ;;
+    crates/zephium-shell/Cargo.toml | xtask/src/main.rs)
+      rust=true
+      workflows=true
+      ;;
     docs/* | .github/*.md | .coderabbit.yaml | .github/ISSUE_TEMPLATE/* | CODEOWNERS | LICENSE*) ;;
     package.json | pnpm-lock.yaml | .node-version | scripts/test-semantic-cdp-action.mjs | scripts/compact-semantic-runtime.mjs)
       frontend=true
