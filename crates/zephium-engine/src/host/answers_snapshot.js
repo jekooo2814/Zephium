@@ -381,9 +381,11 @@ function answerSnapshot(find, listed, sized, thumb, siteMark) {
   const spots = list(search, select(search, near) ? ":is(a[href],[role=button]):has(.ZhosBf):has(.oYQBg)" : near, 6, (one) => {
     const said = noPrototype([], null);
     const rows = apply(many, one, [".oYQBg"]);
-    for (let i = 0; i < 4; i++) {
+    for (let i = 0; i < 8 && said.length < 4; i++) {
       const row = apply(item, rows, [i]);
-      const line = row && joined(parts(row, 256, null, unseen + ",.z3HNkc"), 256);
+      if (!row) break;
+      if (within(row, unseen)) continue;
+      const line = joined(parts(row, 256, null, unseen + ",.z3HNkc"), 256);
       if (line) said[said.length] = line;
     }
     const img = select(one, ".uhHOwf img"), whole = photo(img) || thumb(img);
