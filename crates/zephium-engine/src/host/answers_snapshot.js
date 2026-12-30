@@ -366,16 +366,23 @@ function answerSnapshot(find, listed, sized, thumb, siteMark) {
   // Those are filled in only once somebody sees them. The airlines' own pages
   // stand under them from the start.
   const sold = flights.length ? flights : list(search, 'a[href^="https://www.google.com/travel/clk/"]:has(.ZhosBf):has(.oYQBg)', 6, (one) => {
-    const rows = apply(many, one, [".oYQBg:not(:empty)"]);
+    const rows = apply(many, one, [".oYQBg"]);
     const details = noPrototype([], null);
+    let leadingGap = false;
     for (let i = 0; i < 8 && details.length < 2; i++) {
       const row = apply(item, rows, [i]);
       if (!row) break;
-      if (visible(row)) details[details.length] = row;
+      if (!visible(row)) continue;
+      const value = field(row);
+      if (value) details[details.length] = value;
+      else if (!details.length) leadingGap = true;
     }
+    // With an empty itinerary slot the only remaining line is the site.
+    const siteOnly = leadingGap && details.length === 1;
+    const site = details[siteOnly ? 0 : 1];
     return {
       url: prop(one, "href"), airline: read(one, ".ZhosBf", 96), price: read(one, ".YK0p7d", 48),
-      line: field(details[0]), site: field(details[1], 96),
+      line: siteOnly ? undefined : details[0], site: site && site.length <= 96 ? site : undefined,
       logo: listed(attribute(select(one, "img"), "id")) || siteMark(select(one, "img")) || undefined,
     };
   });
