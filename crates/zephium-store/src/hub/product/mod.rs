@@ -218,6 +218,7 @@ impl ProductStore {
             tx.commit().map_err(error)?;
             drop(backup);
         }
+        filesystem::opened(&db);
         Ok(Self {
             #[cfg(feature = "measure")]
             write_timing: None,
@@ -276,18 +277,20 @@ fn read(
     match query {
             Query::ClosedPages => scope.workspace.ok_or(DbError::InvalidQuery).and_then(|w|window::closed(db,w)).map(View::ClosedPages),
             Query::Outline => scope.workspace.ok_or(DbError::InvalidQuery).and_then(|w|home::outline(db,w)).map(View::Outline),
+            Query::Talks => scope.workspace.ok_or(DbError::InvalidQuery).and_then(|w|home::talks(db,w)).map(View::Talks),
             Query::Field => canvas::field(db).map(View::Field),
             Query::Workspace(id)=>canvas::workspace(db,id,None).map(View::Workspace),
             Query::Card(id)=>scope.workspace.ok_or(DbError::InvalidQuery).and_then(|w|canvas::card(db,w,id)).map(View::Card),
             Query::Snapshot => canvas::snapshot(db, scope, today).map(Box::new).map(View::Snapshot),
             Query::FindWorkspaces(q) => canvas::find(db, &q).map(View::Workspaces),
             Query::Page(id) => db.query_row(
-                "SELECT url,title,zoom,scroll FROM pages WHERE id=?1",
+                "SELECT url,title,zoom,scroll,local_pdf FROM pages WHERE id=?1",
                 [id.to_string()],
                 |r| {
                     let url: String = r.get(0)?;
                     require(valid_page(&url))?;
                     Ok(View::Page {
+                        document:r.get::<_,Option<String>>(4)?.as_deref().map(decode).transpose()?,
                         url,
                         title: r.get(1)?,
                         zoom: r.get(2)?,
@@ -321,6 +324,7 @@ fn read(
             Query::SuggestTask(minutes)=>planner::suggest(db,scope.space,today,minutes).map(View::SuggestedTask),
             Query::Calendar(day)=>planner::calendar(db,scope,day).map(View::Calendar),
             Query::TaskProjects=>planner::projects(db,scope.space).map(View::TaskProjects),
+            Query::TaskCounts=>planner::counts(db,scope.space,today).map(View::TaskCounts),
             Query::TaskDetail(id)=>planner::detail(db,scope.space,id).map(Box::new).map(View::Task),
             Query::WindowTasks => tasks::window(db,scope.space).map(View::WindowTasks),
             Query::Visits => tasks::visits(db).map(View::Visits),
@@ -549,7 +553,9 @@ impl Edit<'_> {
                 owner,
                 title,
                 cards,
-            } => self.start_run(owner, title, cards),
+            } => self.start_run(owner, title, cards, false),
+            Intent::StartTalk { title, cards } => self.start_run(Owner::Agent, title, cards, true),
+            Intent::PlaceTalk(id) => self.place_talk(id),
             Intent::SetRun { run, state, result } => self.set_run(run, state, result),
             Intent::Reviewed(id) => self.reviewed(id),
             Intent::Learn {

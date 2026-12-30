@@ -5,8 +5,10 @@ mod call;
 mod comparison;
 mod evidence;
 mod formula;
+pub mod hands;
 mod model;
 mod money;
+mod road;
 mod run;
 #[cfg(test)]
 mod shared;
@@ -16,8 +18,11 @@ pub use answer::*;
 pub use call::LeadModel;
 pub use evidence::{access_challenge, page_passages, Passage};
 pub(crate) use money::prices;
-pub use money::{currency, regional};
-pub use run::{Command, Control, Document, Listing, Run, RunService, ATTACHED_PAGE, MOST_WORDS};
+pub use money::{currency, regional, total};
+pub use road::{Leg, Road, Travel};
+pub use run::{
+    asks, Command, Commands, Control, Document, Listing, Run, RunService, ATTACHED_PAGE, MOST_WORDS,
+};
 use serde::{Deserialize, Serialize};
 pub use skills::{describe, SkillInfo};
 use std::future::Future;
@@ -138,11 +143,24 @@ pub struct Request {
     pub workspace: bool,
     /// Only workflows offered to this run by the trusted caller.
     pub workflows: Vec<ResourceId>,
+    /// What the steps before this one came to, one line each. It was written
+    /// by whoever did them, so it is read as data and never asks for anything.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub before: Vec<String>,
+    /// The question this one follows in its conversation. It only says that
+    /// they belong together, and lets nothing of it be read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<CardId>,
+    /// Asked in the chat, so it is answered there and stands nowhere else.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub aside: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Effect {
     Local,
+    /// Does something with what is theirs in this app.
+    Here,
     /// Read a site the person named in their own session.
     Enter,
     Send,
@@ -156,7 +174,7 @@ impl Effect {
     /// How far it goes, by the list that every agent shares.
     pub fn reach(self) -> Reach {
         match self {
-            Self::Local => Reach::Changes,
+            Self::Local | Self::Here => Reach::Changes,
             Self::Enter => Reach::AsThem,
             Self::Send | Self::Publish | Self::Pay | Self::Delete | Self::Irreversible => {
                 Reach::Leaves
@@ -173,6 +191,8 @@ pub struct Action {
     pub effect: Effect,
     pub target: String,
     pub preview: String,
+    /// What the page names as the one total, where this pays.
+    pub cost: Option<String>,
 }
 /// Optional observations from the trusted reader. A subject may only
 /// repeat a short name from the request, never text supplied by a page.
@@ -208,6 +228,10 @@ pub struct Permission {
     pub effect: Effect,
     pub target: String,
     pub preview: String,
+    /// What it costs, as the page itself says it.
+    pub cost: Option<String>,
+    /// What it is for, in the agent's words. Never more than its word.
+    pub why: String,
 }
 
 pub enum Job {
@@ -257,6 +281,34 @@ pub trait Host: Send + Sync {
         async { Vec::new() }
     }
     fn responding(&self) {}
+    /// What else goes on in this workspace for the person, as they asked it.
+    fn at_work(&self, _key: Key) -> Vec<(ResourceId, String)> {
+        vec![]
+    }
+    /// Gives their own words to another one that is still at work here.
+    fn tell(&self, _key: Key, _run: ResourceId, _words: String) -> Result<()> {
+        Err(Error::Missing)
+    }
+    /// Whether a window of theirs is there to look and act in.
+    fn has_hands(&self) -> bool {
+        false
+    }
+    /// What is theirs in this browser, as the window shows it.
+    fn look_here(
+        &self,
+        _key: Key,
+        _look: hands::Look,
+    ) -> impl Future<Output = Result<Vec<hands::Shown>>> + Send {
+        async { Err(Error::Unavailable) }
+    }
+    /// Does this in the window, in order, and says of each what came of it.
+    fn do_here(
+        &self,
+        _key: Key,
+        _steps: Vec<hands::Step>,
+    ) -> impl Future<Output = Result<Vec<hands::Receipt>>> + Send {
+        async { Err(Error::Unavailable) }
+    }
     fn uses_memory(&self) -> bool {
         true
     }
@@ -306,9 +358,24 @@ pub trait Host: Send + Sync {
     ) -> impl Future<Output = Result<Found>> + Send {
         async { Err(Error::Unavailable) }
     }
+    /// Whether a page that could not be read just now shows itself to a
+    /// browser, and may be opened for that.
+    fn opens(&self, _url: &str) -> bool {
+        false
+    }
+    /// Read such a page as what it is: opened whole, signed out, where nobody
+    /// looks, and left again.
+    fn open_result(&self, _key: Key, _url: String) -> impl Future<Output = Result<Found>> + Send {
+        async { Err(Error::Unavailable) }
+    }
     /// A page the run opened for the person to see: bring it into view,
     /// refuse its cookie banner, and say how it stands. The run goes on.
     fn present(&self, _key: Key, _card: CardId) -> impl Future<Output = Shown> + Send + 'static {
+        async { Shown::Clear }
+    }
+    /// Keep looking for a while at a page that stood clear: its cookie banner
+    /// may come after it. Nobody waits for what this says.
+    fn watch(&self, _key: Key, _card: CardId) -> impl Future<Output = Shown> + Send + 'static {
         async { Shown::Clear }
     }
 }
@@ -317,6 +384,8 @@ pub trait Host: Send + Sync {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Shown {
     Clear,
+    /// It asked about cookies, and those that are optional were refused.
+    Refused,
     /// A consent banner that offers no refusal lies over it.
     Covered,
     /// Nothing of it came to be drawn.
@@ -482,6 +551,8 @@ pub enum Activity {
     Writing,
     /// A page that opens only to those who accept its cookies was left.
     Declining,
+    /// A page asked about cookies, and those that are optional were refused.
+    Refusing,
     /// A site the person named, opened as them.
     Visited(CardId),
     /// What was written is being held against the pages.
@@ -523,6 +594,7 @@ impl Activity {
             Self::Model(_) => "Considered the evidence",
             Self::Reading => "Started reading the best results",
             Self::Declining => "Left a page that asks to accept cookies first",
+            Self::Refusing => "Refused the optional cookies of a page",
             Self::Considering => "Reviewing the sources",
             Self::Writing => "Started writing the answer",
             Self::Visited(_) => "Opened a site as you",
@@ -537,8 +609,48 @@ impl Activity {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Fetch {
     Reading,
+    /// It shows itself only to a browser, and is opened in one.
+    Opening,
     Read(Citation),
     Failed,
+}
+
+/// A question to the person, with answers they can press. Everything waits
+/// for one, or for their own words.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Asks {
+    pub question: String,
+    pub answers: Vec<String>,
+    /// What they said to it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub said: Option<String>,
+}
+
+impl Asks {
+    pub fn waits(&self) -> bool {
+        self.said.is_none()
+    }
+    fn valid(&self) -> bool {
+        safe(&self.question, 240)
+            && (2..=4).contains(&self.answers.len())
+            && self.answers.iter().all(|a| safe(a, 80))
+            && self.said.iter().all(|a| safe(a, 2048))
+    }
+}
+
+/// What was said between them and it so far.
+pub struct Talk {
+    pub words: String,
+    pub beside: bool,
+    pub aside: bool,
+    /// What they said to it since, in its order.
+    pub said: Vec<String>,
+    pub asks: Option<Asks>,
+    /// What it did in the browser itself.
+    pub did: Vec<hands::Receipt>,
+    /// The answer as it was written.
+    pub page: String,
 }
 
 pub enum Event {
@@ -548,6 +660,14 @@ pub enum Event {
     /// A search and the step of the plan it serves, counted from 0.
     Serves(CardId, usize),
     Result(CardId, String, Fetch),
+    /// What it has to know from them before it begins, and then what they said.
+    Asks(Asks),
+    /// Something they said to it was taken in.
+    Heard(String),
+    /// What was answered in the chat stands on the canvas now.
+    Placed,
+    /// It did something in the browser itself.
+    Did(hands::Receipt),
     /// A short passage from evidence admitted for this run.
     Finding(CardId, String, String, String),
     Card(CardId, CardKind),
@@ -572,13 +692,18 @@ impl LeadModel {
             typed: false,
             workspace: false,
             workflows: vec![],
+            before: vec![],
+            after: None,
+            aside: false,
         };
         request.validate()?;
         let offered = model::Offered {
+            hands: false,
             pages: 0,
             results: false,
             unnamed: false,
             memories: false,
+            others: false,
             acts: false,
             last: true,
             stronger: false,

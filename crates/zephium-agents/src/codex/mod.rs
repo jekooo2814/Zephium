@@ -3,11 +3,35 @@ use serde_json::{json, Value as V};
 
 pub(crate) fn policy(mode: &ModeId) -> Result<(&'static str, &'static str), Failure> {
     match mode.0.as_str() {
-        "ask" => Ok(("on-request", "workspace-write")),
+        // It asks before it changes anything, or runs what does more than look.
+        "ask" => Ok(("untrusted", "workspace-write")),
+        // Free in its folder, and asks for all beyond it.
+        "edits" => Ok(("on-request", "workspace-write")),
         "plan" | "read_only" | "read-only" => Ok(("on-request", "read-only")),
         "full_access" | "full-access" => Ok(("never", "danger-full-access")),
         _ => Err(Failure::Protocol),
     }
+}
+/// What its commands may touch, as a thread or a turn is told of it.
+pub(crate) fn within(sandbox: &str, turn: bool) -> (&'static str, V) {
+    // Here it is a box of ours, which also says what may be read. The other
+    // system has not been tried with one: there it can read everything.
+    #[cfg(target_os = "macos")]
+    let told = {
+        let _ = turn;
+        ("permissions", json!(crate::reads::named(sandbox)))
+    };
+    #[cfg(not(target_os = "macos"))]
+    let told = match (turn, sandbox) {
+        (false, _) => ("sandbox", json!(sandbox)),
+        (true, "workspace-write") => (
+            "sandboxPolicy",
+            json!({"type":"workspaceWrite","networkAccess":false,"excludeSlashTmp":true}),
+        ),
+        (true, "read-only") => ("sandboxPolicy", json!({"type":"readOnly"})),
+        (true, _) => ("sandboxPolicy", json!({"type":"dangerFullAccess"})),
+    };
+    told
 }
 pub(crate) fn args(spec: &StartSpec) -> Result<Vec<String>, Failure> {
     let mut args = vec![];
@@ -41,9 +65,12 @@ pub(crate) fn args(spec: &StartSpec) -> Result<Vec<String>, Failure> {
             ]);
         }
     }
+    args.extend(crate::setup::codex(spec));
     args.extend([
         "-c".into(),
         "sandbox_workspace_write.network_access=false".into(),
+        "-c".into(),
+        "sandbox_workspace_write.exclude_slash_tmp=true".into(),
         "app-server".into(),
     ]);
     Ok(args)
@@ -74,9 +101,26 @@ pub(crate) async fn start(
     let list = link
         .call("model/list", json!({"limit":100}), &mut d.backlog)
         .await?;
+    let own = link
+        .call(
+            "config/read",
+            json!({"cwd":spec.folder,"includeLayers":false}),
+            &mut d.backlog,
+        )
+        .await?;
     let (approval, sandbox) = policy(&spec.mode)?;
-    let mut params =
-        json!({"cwd":spec.folder,"approvalPolicy":approval,"sandbox":sandbox,"model":spec.model});
+    let mut params = json!({"cwd":spec.folder,"approvalPolicy":approval,"model":spec.model});
+    let (key, within) = within(sandbox, false);
+    params[key] = within.clone();
+    // The person answers. Without this another model may say yes for them.
+    params["approvalsReviewer"] = json!("user");
+    params["config"] = crate::setup::servers_off(&own["config"], spec)?;
+    // What a project wrote down is left out with the rest of what it brings.
+    if let Some(words) = crate::setup::written(&spec.folder, &spec.provider) {
+        let theirs = own["config"]["developer_instructions"].as_str();
+        let theirs = theirs.map(|w| format!("{w}\n\n")).unwrap_or_default();
+        params["developerInstructions"] = json!(theirs + &words);
+    }
     let method = match &spec.launch {
         Launch::New { .. } => "thread/start",
         Launch::Continue(id) => {
@@ -93,6 +137,10 @@ pub(crate) async fn start(
         resuming.await?
     }
     let result = link.call(method, params, &mut d.backlog).await?;
+    // An older one does not know the box and would go on without a word.
+    if key == "permissions" && result["activePermissionProfile"]["id"] != within {
+        return Err(Failure::BelowFloor);
+    }
     d.native = NativeId(ident(&result["thread"]["id"])?);
     let thread = &result["thread"];
     d.parent = ident(&thread["parentThreadId"])
@@ -119,6 +167,7 @@ pub(crate) async fn start(
         resume_after_restart: true,
         modes: vec![
             mode("ask", "Ask"),
+            mode("edits", "Edits"),
             mode("plan", "Plan"),
             mode("read_only", "Read only"),
             mode("full_access", "Full access"),
@@ -201,13 +250,11 @@ pub(crate) async fn history(
 pub(crate) fn body(v: &V) -> ItemBody {
     match s(v, "type") {
         "userMessage" => ItemBody::User {
-            text: cap(
-                &arr(&v["content"])
-                    .filter_map(|b| b["text"].as_str())
-                    .collect::<Vec<_>>()
-                    .join("\n"),
-                TEXT,
-            ),
+            // The words come first. What else is told goes along with them and
+            // was not said by the person.
+            text: arr(&v["content"])
+                .find_map(|b| b["text"].as_str())
+                .map_or_else(String::new, |t| cap(t, TEXT)),
             attachments: vec![],
             handoff: None,
         },
@@ -243,7 +290,13 @@ pub(crate) fn body(v: &V) -> ItemBody {
                             from: cap(from, 4096),
                         }),
                     };
-                    file(dest.unwrap_or(from), kind, field(&f["diff"], TEXT))
+                    let diff = field(&f["diff"], TEXT);
+                    let diff = match kind {
+                        FileChangeKind::Add => whole('+', &diff),
+                        FileChangeKind::Delete => whole('-', &diff),
+                        _ => diff,
+                    };
+                    file(dest.unwrap_or(from), kind, diff)
                 })
                 .collect(),
         },
@@ -340,7 +393,18 @@ pub(crate) async fn receive(
                     d.user_inputs.remove(s(i, "clientId"));
                 }
             }
-            d.item(id, normalized, status)
+            let item = d.item(id.clone(), normalized, status);
+            if method == "item/completed"
+                && d.turn.as_ref().is_some_and(|t| p["turnId"] == t.0)
+                && !d.requests.contains_key(&RequestId(format!("s:{}", id.0)))
+                && let Some(questions) = asked_on_the_way(i)
+            {
+                let mut events = vec![item];
+                let kind = RequestKind::Question { questions };
+                events.extend(d.request(&i["id"], p, kind, vec![], Some(id))?);
+                return Ok(events);
+            }
+            item
         }
         "item/fileChange/patchUpdated" => {
             let id = ItemId(ident(&p["itemId"])?);
@@ -420,6 +484,56 @@ pub(crate) async fn receive(
     };
     Ok(vec![event])
 }
+/// A question it asks with its words and goes on, waiting or not. Nothing on
+/// the wire is open for it: the answer is said into the turn.
+fn asked_on_the_way(item: &V) -> Option<Vec<Question>> {
+    if item["type"] != "agentMessage" || item["delivery"] != "async" {
+        return None;
+    }
+    let rows = item["questions"].as_array()?;
+    if rows.is_empty() || rows.len() > 3 {
+        return None;
+    }
+    rows.iter()
+        .enumerate()
+        .map(|(n, q)| {
+            let text = q["title"].as_str().filter(|t| !t.trim().is_empty())?;
+            let options: Vec<_> = arr(&q["options"]).collect();
+            let options = options.iter().map(|o| {
+                let label = o.as_str().filter(|o| !o.trim().is_empty())?;
+                Some(QuestionChoice {
+                    label: cap(label, 512),
+                    description: None,
+                })
+            });
+            let options: Vec<_> = options.collect::<Option<_>>()?;
+            (options.len() <= 4).then(|| Question {
+                id: n.to_string(),
+                text: cap(text, 2048),
+                multiple: false,
+                options,
+            })
+        })
+        .collect()
+}
+/// What is said into the turn as the answer to such a question. None where a
+/// request of the wire is answered.
+pub(crate) fn said_as_answer(p: &Pending, a: &Answer) -> Option<String> {
+    asked_on_the_way(&p.params["item"])?;
+    let (RequestKind::Question { questions }, Answer::Answers(rows)) = (&p.request.kind, a) else {
+        return Some("I leave that open. Decide it yourself.".into());
+    };
+    let one = questions.len() == 1;
+    let lines = questions.iter().zip(rows).map(|(q, row)| {
+        let row = row.join(", ");
+        if one {
+            row
+        } else {
+            format!("{} {row}", q.text)
+        }
+    });
+    Some(lines.collect::<Vec<_>>().join("\n"))
+}
 fn failure(e: &V) -> Failure {
     match e["codexErrorInfo"].as_str() {
         Some("usageLimitExceeded") => Failure::UsageLimit { resets_at: None },
@@ -452,6 +566,24 @@ fn decision(v: &V) -> Option<RequestOption> {
         ),
         _ => return None,
     })
+}
+/// A file that came or went as a change of all its lines. It is told as its
+/// words alone, and some of these may look like lines of a change.
+fn whole(sign: char, words: &str) -> String {
+    let lines = words.lines().count();
+    let mut out = match sign {
+        '+' => format!("@@ -0,0 +1,{lines} @@\n"),
+        _ => format!("@@ -1,{lines} +0,0 @@\n"),
+    };
+    if words.starts_with(out.trim_end()) {
+        return words.to_owned();
+    }
+    for line in words.lines() {
+        out.push(sign);
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
 }
 fn scope_path(path: &str) -> bool {
     !path.is_empty() && path.len() <= 4096 && !path.chars().any(char::is_control)
@@ -514,6 +646,30 @@ pub(crate) fn scope_edit(request: &mut Request, d: &Driver, history: &crate::his
             .retain(|o| matches!(o.kind, OptionKind::Deny | OptionKind::Cancel));
     }
 }
+/// Whether a question is about its command and nothing else: no way out to the
+/// network, no more rights, and nothing that is not known here.
+fn alone(p: &V) -> bool {
+    let known = [
+        "availableDecisions",
+        "command",
+        "commandActions",
+        "cwd",
+        "itemId",
+        "proposedExecpolicyAmendment",
+        "reason",
+        "startedAtMs",
+        "threadId",
+        "turnId",
+    ];
+    p.as_object().is_some_and(|all| {
+        all.iter().all(|(key, value)| match key.as_str() {
+            "kind" => value == "command",
+            // Elsewhere than on this computer the folder is another one.
+            "environmentId" => value.is_null() || value == "local",
+            key => value.is_null() || known.contains(&key),
+        })
+    })
+}
 async fn request(
     d: &mut Driver,
     link: &mut Link,
@@ -549,6 +705,7 @@ async fn request(
                     command: field(&p["command"], TEXT),
                     cwd: field(&p["cwd"], 4096),
                     reason,
+                    alone: alone(p),
                 },
                 opts,
             )
@@ -610,7 +767,8 @@ async fn request(
     d.request(&v["id"], p, kind, opts, item)
 }
 pub(crate) fn answer(p: &Pending, a: &Answer) -> Result<V, Failure> {
-    if !valid_answer(&p.request, a) {
+    // No request of the wire stands behind a question asked on the way.
+    if !valid_answer(&p.request, a) || asked_on_the_way(&p.params["item"]).is_some() {
         return Err(Failure::Protocol);
     }
     let choice = if let Answer::Option(s) = a {
@@ -648,4 +806,64 @@ pub(crate) fn answer(p: &Pending, a: &Answer) -> Result<V, Failure> {
         }
     };
     Ok(json!({"jsonrpc":"2.0","id":p.wire_id,"result":result}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_file_that_is_new_or_gone_changes_in_all_its_lines() {
+        let words = "<style>\n  a { top: 0 }\n- one\n+++ two\n--- three\n\n</style>\n";
+        let told = |kind: &str| {
+            let change = json!({"path": "a.html", "kind": {"type": kind}, "diff": words});
+            match body(&json!({"type": "fileChange", "changes": [change]})) {
+                ItemBody::FileChange { files } => files[0].clone(),
+                other => panic!("{other:?}"),
+            }
+        };
+        let (came, went) = (told("add"), told("delete"));
+        assert_eq!((came.added, came.removed), (7, 0));
+        assert_eq!((went.added, went.removed), (0, 7));
+        let lines = came.diff.lines().skip(1);
+        assert!(lines.eq(words.lines().map(|l| format!("+{l}"))));
+    }
+
+    #[test]
+    fn a_question_that_carries_more_than_its_command_is_not_alone() {
+        let asks = |more: V| {
+            let mut p = json!({
+                "threadId": "t", "turnId": "u", "itemId": "i", "startedAtMs": 1,
+                "command": "ls", "cwd": "/a", "commandActions": [], "reason": "To look",
+                "approvalId": null, "environmentId": null, "networkApprovalContext": null,
+                "proposedExecpolicyAmendment": ["ls"], "proposedNetworkPolicyAmendments": null,
+            });
+            for (key, value) in more.as_object().unwrap() {
+                p[key] = value.clone();
+            }
+            alone(&p)
+        };
+        assert!(asks(json!({})));
+        assert!(asks(json!({"kind": "command", "environmentId": "local"})));
+        for more in [
+            json!({"kind": "stdin"}),
+            json!({"approvalId": "a"}),
+            json!({"environmentId": "far"}),
+            json!({"networkApprovalContext": {"host": "a.example", "protocol": "https"}}),
+            json!({"proposedNetworkPolicyAmendments": []}),
+            json!({"additionalPermissions": {"fileSystem": {"read": ["/"]}}}),
+            json!({"whatComesLater": false}),
+        ] {
+            assert!(!asks(more.clone()), "{more}");
+        }
+    }
+
+    #[test]
+    fn what_goes_along_is_not_shown_as_said() {
+        let told = json!({"type":"userMessage","content":[
+            {"type":"text","text":"What does it hold?"},
+            {"type":"text","text":"The person took back your last change."},
+        ]});
+        assert!(matches!(body(&told), ItemBody::User { text, .. } if text == "What does it hold?"));
+    }
 }

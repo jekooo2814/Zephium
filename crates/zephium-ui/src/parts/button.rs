@@ -1,17 +1,23 @@
+use std::cell::Cell;
 use std::rc::Rc;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    div, linear_color_stop, linear_gradient, px, App, Background, Div, ElementId, Hsla,
-    InteractiveElement, IntoElement, ParentElement, Pixels, RenderOnce, Role, SharedString,
-    StatefulInteractiveElement, Styled, Window,
+    canvas, div, linear_color_stop, linear_gradient, px, App, Background, Bounds, Div, ElementId,
+    Hsla, InteractiveElement, IntoElement, ParentElement, Pixels, Point, RenderOnce, Role,
+    SharedString, StatefulInteractiveElement, Styled, Window,
 };
 
 use super::menu::Tooltip;
-use super::{held, Handler, Held, Pointer, RunMark, RunState, Touch, Turning, Typed, Warm};
+use super::{
+    flyout, held, Handler, Held, OpensAt, Pointer, RunMark, RunState, Touch, Turning, Typed, Warm,
+};
 use crate::material::{focus_ring, Edge, Lit, Reach, Relief};
+use crate::movement::Opening;
 use crate::sign::{Glyph, Sign};
-use crate::tokens::{opacity, size, space, text, ActiveLook, Buttons, Depth, Look, Near, Step};
+use crate::tokens::{
+    motion, opacity, size, space, text, ActiveLook, Buttons, Depth, Look, Near, Step,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ButtonKind {
@@ -19,6 +25,8 @@ pub enum ButtonKind {
     Main,
     /// A lit piece on whatever holds it.
     Usual,
+    /// The second one beside the main one: a soft tone, hardly raised.
+    Soft,
     /// Words or an icon until the pointer comes.
     Bare,
     /// Can't be undone.
@@ -167,6 +175,15 @@ pub(super) fn paint(kind: ButtonKind, warm: Warm, on: bool, look: &Look) -> Pain
                 depth: ground.depth,
             }
         }
+        ButtonKind::Soft => Paint {
+            fill: warm
+                .tone(fill.quiet_hover, fill.quiet_on, fill.quiet)
+                .into(),
+            edge: (!warm.down).then(|| look.edge(Relief::Sheet, Reach::Control)),
+            words: ink.primary,
+            sign,
+            depth: Depth::Level,
+        },
         ButtonKind::Danger => {
             let ground = ground(warm, on, look);
             let wash = look.status.bad.wash;
@@ -207,9 +224,13 @@ pub struct Button {
     words: bool,
     sign: Option<Sign>,
     image: Option<std::sync::Arc<gpui::RenderImage>>,
+    makers: Vec<crate::maker::Maker>,
+    face: bool,
     kind: ButtonKind,
     size: ButtonSize,
     keys: Option<SharedString>,
+    /// The keys that stand in the place of its words.
+    instead: Option<SharedString>,
     /// The keys shown in its help, for a button without words.
     help_keys: Option<SharedString>,
     spoken: Option<SharedString>,
@@ -219,6 +240,12 @@ pub struct Button {
     near: Near,
     held: Held,
     press: Option<Handler>,
+    open: Option<OpensAt>,
+    help: Option<SharedString>,
+    help_above: bool,
+    softly: bool,
+    crossed: bool,
+    warn_on_hover: bool,
 }
 
 held!(Button);
@@ -231,9 +258,12 @@ impl Button {
             words: true,
             sign: None,
             image: None,
+            makers: vec![],
+            face: false,
             kind: ButtonKind::Usual,
             size: ButtonSize::Medium,
             keys: None,
+            instead: None,
             help_keys: None,
             spoken: None,
             on: false,
@@ -241,6 +271,12 @@ impl Button {
             near: Near::HERE,
             held: Held::default(),
             press: None,
+            open: None,
+            help: None,
+            help_above: false,
+            softly: false,
+            crossed: false,
+            warn_on_hover: false,
         }
     }
 
@@ -261,6 +297,25 @@ impl Button {
         self
     }
 
+    /// The mark of whoever made what it starts, in place of a sign.
+    pub fn maker(mut self, maker: crate::maker::Maker) -> Self {
+        self.makers = vec![maker];
+        self
+    }
+
+    /// Several of them joined to one button.
+    pub fn makers(mut self, makers: Vec<crate::maker::Maker>) -> Self {
+        self.makers = makers;
+        self
+    }
+
+    /// A face in place of the sign, as large as the button. What it is at is
+    /// all it says, so nothing stands behind it.
+    pub fn face(mut self, face: std::sync::Arc<gpui::RenderImage>) -> Self {
+        self.face = true;
+        self.image(face)
+    }
+
     pub fn kind(mut self, kind: ButtonKind) -> Self {
         self.kind = kind;
         self
@@ -275,6 +330,19 @@ impl Button {
     }
     pub fn keys(mut self, keys: impl Into<SharedString>) -> Self {
         self.keys = Some(keys.into());
+        self
+    }
+    /// While `held` its keys stand where its words are. It stays as wide.
+    pub fn instead(mut self, keys: impl Into<SharedString>, held: bool) -> Self {
+        self.instead = held.then(|| keys.into()).filter(|keys| !keys.is_empty());
+        self
+    }
+    pub fn crossed(mut self, crossed: bool) -> Self {
+        self.crossed = crossed;
+        self
+    }
+    pub fn warn_on_hover(mut self) -> Self {
+        self.warn_on_hover = true;
         self
     }
     pub fn help_keys(mut self, keys: impl Into<SharedString>) -> Self {
@@ -305,6 +373,30 @@ impl Button {
         self.press = Some(Rc::new(press));
         self
     }
+    /// What its tooltip says, where its name is not enough. It shows while the
+    /// button is held down too.
+    pub fn help(mut self, words: impl Into<SharedString>) -> Self {
+        self.help = Some(words.into());
+        self
+    }
+    /// Its help stands over it, not at the pointer: it is at the window's foot.
+    pub fn help_above(mut self) -> Self {
+        self.help_above = true;
+        self
+    }
+    /// A sign that changes comes in, rather than being there at once.
+    pub fn softly(mut self) -> Self {
+        self.softly = true;
+        self
+    }
+    /// What it opens at a point, on the way down, in place of a press.
+    pub fn on_open(
+        mut self,
+        open: impl Fn(Point<Pixels>, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.open = Some(Rc::new(open));
+        self
+    }
 }
 
 impl RenderOnce for Button {
@@ -312,11 +404,27 @@ impl RenderOnce for Button {
         let look = cx.look();
         let touch = Touch::new(&self.id, self.held, window, cx);
         let warm = touch.warm(window, cx);
-        let mut paint = paint(self.kind, warm, self.on, &look);
+        let mut paint = paint(self.kind, warm, self.on && !self.face, &look);
+        if self.warn_on_hover {
+            paint.words = warm.tone(paint.words, look.status.bad.text, look.status.bad.text);
+            paint.sign = warm.tone(paint.sign, look.status.bad.text, look.status.bad.text);
+        }
         let near = self.near;
+        let picture = near.of(match self.face {
+            true => self.size.height() - space::s2(),
+            false => self.size.icon(),
+        });
         let h = near.of(self.size.height());
         let round = h / 2.;
         let has_sign = self.sign.is_some();
+        let from = self
+            .open
+            .as_ref()
+            .map(|_| flyout::opener(&self.id, window, cx));
+        let seen = match self.sign {
+            Some(sign) if self.softly => coming(&self.id, sign, window, cx),
+            _ => 1.,
+        };
         // A small ring takes the place of the icon, or of the words where they
         // stand alone. The button stays as wide as it is.
         let ring = self.busy.map(|turning| {
@@ -339,7 +447,10 @@ impl RenderOnce for Button {
             .justify_center()
             .gap(near.of(self.size.gap()))
             .h(h)
-            .when(!self.words, |el| el.w(h))
+            .when(!self.words && self.makers.len() < 2, |el| el.w(h))
+            .when(!self.words && self.makers.len() > 1, |el| {
+                el.px(crate::tokens::space::s4())
+            })
             .when(self.words, |el| {
                 el.pl(near.of(self.size.pad(has_sign)))
                     .pr(near.of(self.size.pad(self.keys.is_some())))
@@ -371,18 +482,69 @@ impl RenderOnce for Button {
                         .size(near.of(self.size.icon()))
                         .child(ring),
                 ),
-                (None, _) if self.image.is_some() => el.children(
-                    self.image
-                        .map(|image| gpui::img(image).size(near.of(self.size.icon()))),
-                ),
-                (None, Some(sign)) => el.child(
+                (None, _) if self.image.is_some() => {
+                    el.children(self.image.map(|image| gpui::img(image).size(picture)))
+                }
+                (None, Some(sign)) if self.crossed => {
+                    let side = near.of(self.size.icon());
+                    let ink = look.ink.secondary;
+                    el.child(super::row::crossed(
+                        Glyph::new(sign).size(side).color(ink),
+                        side,
+                        ink,
+                    ))
+                }
+                (None, Some(sign)) if self.makers.is_empty() => el.child(
                     Glyph::new(sign)
                         .size(near.of(self.size.icon()))
-                        .color(paint.sign),
+                        .color(paint.sign.opacity(seen)),
                 ),
-                (None, None) => el,
+                (None, _) if self.makers.len() == 1 => {
+                    el.children(self.makers.first().map(|maker| {
+                        crate::maker::MakerMark::new(*maker)
+                            .size(near.of(self.size.icon()))
+                            .ink(paint.sign)
+                    }))
+                }
+                (None, _) if !self.makers.is_empty() => {
+                    // Round pieces, each a little over the one before it.
+                    let side = h - crate::tokens::space::s8();
+                    let over = side * 0.28;
+                    let under = self.makers.len() - 1;
+                    el.child(div().flex().items_center().children(
+                        self.makers.iter().enumerate().map(|(i, maker)| {
+                            div()
+                                .flex()
+                                .flex_none()
+                                .items_center()
+                                .justify_center()
+                                .size(side)
+                                .when(i < under, |el| el.mr(-over))
+                                .bg(look.tone.raised)
+                                .shadow(look.shadow(Depth::Control))
+                                .child(
+                                    crate::maker::MakerMark::new(*maker)
+                                        .size(side * 0.62)
+                                        .ink(paint.sign),
+                                )
+                                .lit(side / 2., look.edge(Relief::Raised, Reach::Control))
+                        }),
+                    ))
+                }
+                (None, _) => el,
             })
-            .when(self.words, |el| el.child(self.name.clone()))
+            .when(self.words, |el| match self.instead {
+                None => el.child(self.name.clone()),
+                Some(keys) => el.child(div().opacity(0.).child(self.name.clone())).child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(keys),
+                ),
+            })
             .when_some(self.keys, |el, keys| {
                 el.child(
                     div()
@@ -402,16 +564,65 @@ impl RenderOnce for Button {
             .when(touch.shows_focus(window), |el| {
                 el.child(focus_ring(round, &look))
             });
-        let help =
-            (!self.on && (!self.words || self.help_keys.is_some())).then(|| match self.help_keys {
-                Some(keys) => Tooltip::new(self.name).keys(keys),
-                None => Tooltip::new(self.name),
-            });
-        let el = el.when_some(help, |el, help| {
-            el.tooltip(move |_, cx| help.clone().view(cx))
+        let usual = !self.on && (!self.words || self.help_keys.is_some());
+        let help = self.help.or_else(|| usual.then_some(self.name));
+        let help = help.map(|words| match self.help_keys {
+            Some(keys) => Tooltip::new(words).keys(keys),
+            None => Tooltip::new(words),
         });
-        touch.wire(el, self.press.filter(|_| self.busy.is_none()))
+        let el = match help {
+            Some(help) => helped(el, help, self.help_above),
+            None => el,
+        };
+        match (self.open, from) {
+            (Some(open), Some((spot, records))) => touch.opens(el.child(records), spot, open),
+            _ => touch.wire(el, self.press.filter(|_| self.busy.is_none())),
+        }
     }
+}
+
+/// Gives `el` its help, at the pointer or over itself.
+fn helped<E: ParentElement + StatefulInteractiveElement>(el: E, help: Tooltip, above: bool) -> E {
+    if !above {
+        return el.tooltip(move |_, cx| help.clone().view(cx));
+    }
+    let at = Rc::new(Cell::new(Bounds::default()));
+    let records = canvas(
+        {
+            let at = at.clone();
+            move |bounds, _, _| at.set(bounds)
+        },
+        |_, _, _, _| (),
+    )
+    .absolute()
+    .top_0()
+    .left_0()
+    .size_full();
+    el.child(records)
+        .tooltip(move |window, cx| help.clone().above(at.get(), window).view(cx))
+}
+
+/// How much of a sign is seen that has taken another's place.
+fn coming(id: &ElementId, sign: Sign, window: &mut Window, cx: &mut App) -> f32 {
+    let state = window.use_keyed_state((id.clone(), "sign"), cx, |_, _| {
+        let opening = Opening::new(motion::menu_seen(), motion::menu_close());
+        (sign, opening.opened())
+    });
+    let reduce = cx.look().reduce_motion;
+    let now = cx.background_executor().now();
+    let (seen, moving) = state.update(cx, |(had, opening), _| {
+        if *had != sign {
+            *had = sign;
+            opening.jump(false);
+            opening.turn(true, reduce);
+        }
+        let moving = opening.step(now);
+        (opening.part(), moving)
+    });
+    if moving {
+        window.request_animation_frame();
+    }
+    seen
 }
 
 /// A button that opens a menu: what is chosen now, and a small arrow.
@@ -425,6 +636,8 @@ pub struct MenuButton {
     open: bool,
     held: Held,
     press: Option<Handler>,
+    help: Option<SharedString>,
+    help_above: bool,
 }
 
 held!(MenuButton);
@@ -440,6 +653,8 @@ impl MenuButton {
             open: false,
             held: Held::default(),
             press: None,
+            help: None,
+            help_above: false,
         }
     }
     pub fn sign(mut self, sign: Sign) -> Self {
@@ -460,6 +675,16 @@ impl MenuButton {
     }
     pub fn on_press(mut self, press: impl Fn(&mut Window, &mut App) + 'static) -> Self {
         self.press = Some(Rc::new(press));
+        self
+    }
+    /// What it chooses, for a tooltip while its menu is away.
+    pub fn help(mut self, words: impl Into<SharedString>) -> Self {
+        self.help = Some(words.into());
+        self
+    }
+    /// Its help stands over it: it is at the window's foot.
+    pub fn help_above(mut self) -> Self {
+        self.help_above = true;
         self
     }
 }
@@ -508,6 +733,10 @@ impl RenderOnce for MenuButton {
             )
             .when(touch.shows_focus(window), |el| {
                 el.child(focus_ring(h / 2., &look))
+            })
+            .map(|el| match self.help.filter(|_| !self.open) {
+                Some(words) => helped(el, Tooltip::new(words), self.help_above),
+                None => el,
             });
         touch.wire(el, self.press)
     }

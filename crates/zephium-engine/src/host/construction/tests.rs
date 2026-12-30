@@ -1,6 +1,92 @@
 use super::*;
 
 #[test]
+fn a_refused_first_address_reports_the_load_failure_before_retiring_the_view() {
+    let id = ItemId::generate();
+    let profile = zephium_core::ids::ProfileId::generate();
+    let mut gate = crate::RetirementGate::default();
+    let token = gate.reserve_item(id, profile).unwrap();
+    let permit = EventPermit::bound(&token);
+    let (send, receive) = std::sync::mpsc::channel();
+    let sink = super::super::Sink::new(Arc::new(move |event| send.send(event).unwrap()));
+    refuse_initial_navigation(&permit, &sink, id);
+    let events: Vec<_> = receive
+        .try_iter()
+        .filter_map(|event| gate.filter_event(event))
+        .collect();
+    assert_eq!(
+        events,
+        [
+            EngineEvent::NativeNavigationRefused {
+                id,
+                embedded: false
+            },
+            EngineEvent::ViewCreationFailed { id },
+        ]
+    );
+    let replacement = gate.reserve_item(id, profile).unwrap();
+    refuse_initial_navigation(&permit, &sink, id);
+    assert!(receive.try_recv().is_err());
+    assert!(gate.allows_item_token(id, &replacement));
+}
+
+#[cfg(windows)]
+#[test]
+fn viewer_frames_cannot_offer_a_registered_app_even_on_a_press() {
+    let mail = "mailto:desk@example.com";
+    assert!(app_link_target(false, mail).is_some());
+    assert!(app_link_target(true, mail).is_none());
+    assert!(app_link_target(true, "file:///invalid/adjacent.txt").is_none());
+    assert!(app_link_target(true, "https://example.com/").is_none());
+}
+
+#[cfg(windows)]
+#[test]
+fn failed_first_controller_can_retry_once_before_quit_only() {
+    use windows::Win32::Foundation::{E_ABORT, E_ACCESSDENIED, E_UNEXPECTED};
+    let failed = |code| {
+        wry::Error::WebView2Error(webview2_com::Error::WindowsError(
+            windows_core::Error::from_hresult(code),
+        ))
+    };
+    for code in [E_ABORT, E_UNEXPECTED] {
+        let retry = Rc::new(Cell::new(false));
+        let transient = native_failure("view", "controller", &failed(code));
+        assert!(request_retry(Some(&retry), transient));
+        assert!(retry.get());
+        assert!(!request_retry(None, transient));
+        assert!(!native_failure("view", "protection", &failed(code)));
+    }
+    assert!(!native_failure(
+        "view",
+        "controller",
+        &failed(E_ACCESSDENIED)
+    ));
+    let build = crate::ViewConstruction::begin().unwrap();
+    assert!(crate::ViewConstruction::current().stop());
+    let retry = Rc::new(Cell::new(false));
+    let transient = native_failure("view", "controller", &failed(E_UNEXPECTED));
+    assert!(!request_retry(Some(&retry), transient));
+    assert!(!retry.get());
+    drop(build);
+    assert!(crate::ViewConstruction::begin().is_none());
+}
+
+#[cfg(windows)]
+#[test]
+fn only_the_first_page_of_a_run_may_be_tried_again() {
+    let asked = AtomicBool::new(false);
+    let retry = Rc::new(Cell::new(false));
+    assert!(matches!(
+        first_page(&asked, &retry),
+        NativeViewPurpose::FirstTab(_)
+    ));
+    for _ in 0..2 {
+        assert!(matches!(first_page(&asked, &retry), NativeViewPurpose::Tab));
+    }
+}
+
+#[test]
 fn wry_document_start_selection_preserves_protected_order_and_frame_policy() {
     use zephium_core::ids::ScriptId;
     use zephium_core::injection::MatchSet;

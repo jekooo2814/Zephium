@@ -562,6 +562,10 @@ impl RenderOnce for PlaceRow {
             .role(Role::ListItem)
             .aria_label(self.spoken.unwrap_or(self.name))
             .aria_selected(self.cursor)
+            // The list has the keyboard; a screen reader follows the cursor.
+            .when(self.ring && !touch.holds(window), |el| {
+                el.aria_active_descendant()
+            })
             .relative()
             .flex()
             .flex_none()
@@ -680,7 +684,7 @@ impl RenderOnce for Empty {
             .flex_col()
             .items_start()
             .gap(space::s4())
-            .px(space::s12())
+            .px(space::s8())
             .pt(space::s16())
             .step(text::body())
             .child(

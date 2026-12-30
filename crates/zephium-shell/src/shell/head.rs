@@ -127,35 +127,70 @@ impl Shell {
         let mut head = line();
         if beside > 0. {
             // An empty canvas says where you are in its middle.
-            // The open field is wider, and the name gives way to it.
-            let open = size::field_open().min(well.size.width - space::s32() * 2.);
-            let closed = size::field_closed();
-            let field = closed + (open - closed).max(px(0.)) * self.field_part();
+            let field = zephium_ui::parts::field::closed(well.size.width, self.beside());
             let room = (well.size.width - field) / 2. - left - space::s24();
             let room = room - private;
             // Less than this says nothing.
             let fits = room > size::control_l() * 2.;
-            let name = (fits && self.dock.target() > 0.5).then(|| self.workspace_name());
+            let over = self.session_layer.read(cx).whole.is_some();
+            let mut name =
+                (fits && !over && self.dock.target() > 0.5).then(|| self.workspace_name());
+            let pad = space::s8();
+            let step = text::title();
+            // Alone it goes on until just before the field.
+            let mut across = room + space::s16();
+            let mut stands = None;
+            // The words leave as soon as the field begins to open.
+            let quiet = (1. - self.field_part() * 4.).clamp(0., 1.);
+            if let Some(name) = name.as_mut().filter(|_| quiet > 0.) {
+                let whole = Name::seen(name, step, Pixels::MAX, cx).1 + pad * 2.;
+                if let Some((words, el)) = self.standing_short(room, whole, cx) {
+                    // They follow the last word that is seen of it.
+                    let (seen, wide) = Name::seen(name, step, room - words - pad * 2., cx);
+                    (*name, across) = (seen, wide + pad * 2.);
+                    stands = Some(div().flex_none().opacity(beside * quiet).child(el));
+                }
+            }
+            // The name itself goes as the field comes over it.
+            let clear = name.as_ref().map_or(1., |name| {
+                let words = Name::seen(name, step, Pixels::MAX, cx)
+                    .1
+                    .min(across - pad * 2.);
+                let ends = well.left() + space::s8() + left + private + pad + words;
+                match self.field_bounds {
+                    field if field.is_empty() => 1.,
+                    field => ((field.left() - ends) / space::s8()).clamp(0., 1.),
+                }
+            });
             if name.is_some() {
                 head = head.bg(cx.look().tone.well.opacity(beside));
             }
-            head = head.children(name.map(|name| {
+            // What stands beside the name takes of its room, not of the field's.
+            let mut names = div().flex().items_center().min_w_0().max_w(room);
+            names = names.children(name.map(|name| {
                 div()
-                    .opacity(beside)
+                    .opacity(beside * clear)
                     .min_w_0()
-                    .max_w(room)
-                    .px(space::s8())
+                    .max_w(across)
+                    .px(pad)
                     .py(space::s4())
                     .ml(-space::s2())
-                    .step(text::title())
+                    .step(step)
                     .text_color(cx.look().ink.primary)
                     .child(Name::new(name))
             }));
-            // Where it stands, once there is room for that as well.
-            if fits && room > size::control_l() * 6. && self.dock.target() > 0.5 {
-                let stands = self.standing_short(cx);
-                head = head.children(stands.map(|el| div().opacity(beside).child(el)));
+            if over && self.dock.target() > 0.5 {
+                names = names.child(
+                    tool(
+                        "from-session",
+                        Sign::Canvas,
+                        "Back to the canvas",
+                        Command::Escape,
+                    )
+                    .help_keys("Esc"),
+                );
             }
+            head = head.child(names).children(stands);
         }
         let shown = self.top.value().clamp(0., 1.);
         let card = self.front_card().and_then(|id| Some((id, self.card(id)?)));

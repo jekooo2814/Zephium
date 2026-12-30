@@ -10,7 +10,7 @@ use gpui::{
     IntoElement, ParentElement as _, Pixels, SharedString, StatefulInteractiveElement as _,
     Styled as _, StyledText,
 };
-use zephium_ui::parts::{Body, Button, ButtonSize, Opens, Stand, StandMark, Typed as _};
+use zephium_ui::parts::{Body, Button, ButtonSize, Name, Opens, Stand, StandMark, Typed as _};
 use zephium_ui::tokens::{line, radius, size, space, text, ActiveLook as _, Look};
 
 use super::places::{Act, Need, TaskRow, TaskState};
@@ -114,35 +114,43 @@ impl Standing {
         told
     }
 
-    /// The one thing that is said beside the name.
-    fn short(&self) -> (bool, String) {
+    /// The one thing that is said beside the name, and in fewer words where
+    /// those have no room.
+    fn short(&self) -> (bool, [String; 2]) {
         let waits = self.waits.len();
         if let ([name], 1) = (&*self.asks, waits) {
             let words = match brief(name) {
                 true => format!("{name} asks you"),
                 false => "A question for you".into(),
             };
-            (true, words)
+            (true, [words, "Asks you".into()])
         } else if waits > 0 {
-            let waits = match waits {
-                1 => "1 waits for you".into(),
-                n => format!("{n} wait for you"),
+            let (waits, few) = match waits {
+                1 => ("1 waits for you".into(), "1 waits".into()),
+                n => (format!("{n} wait for you"), format!("{n} wait")),
             };
-            (true, waits)
+            (true, [waits, few])
         } else if let [job] = &*self.ready {
             let words = match brief(&job.title) {
                 true => format!("{} is ready", job.title),
                 false => "Ready to look at".into(),
             };
-            (false, words)
+            (false, [words, "Ready".into()])
         } else if !self.ready.is_empty() {
-            (false, format!("{} are ready", self.ready.len()))
-        } else if !self.moves.is_empty() {
-            (false, format!("{} at work", self.moves.len()))
-        } else if self.done.0 == 0 {
-            (false, format!("{} to do", self.done.1))
+            let ready = self.ready.len();
+            (
+                false,
+                [format!("{ready} are ready"), format!("{ready} ready")],
+            )
         } else {
-            (false, format!("{} of {} done", self.done.0, self.done.1))
+            let words = if !self.moves.is_empty() {
+                format!("{} at work", self.moves.len())
+            } else if self.done.0 == 0 {
+                format!("{} to do", self.done.1)
+            } else {
+                format!("{} of {} done", self.done.0, self.done.1)
+            };
+            (false, [words.clone(), words])
         }
     }
 }
@@ -150,6 +158,12 @@ impl Standing {
 /// Whether a name can be said beside the workspace's own.
 fn brief(name: &str) -> bool {
     name.chars().count() <= 14
+}
+
+/// The words stand beside the name whole or not at all. The name gives way to
+/// them, down to what can still be read of it. What the words may take.
+fn share(room: Pixels, name: Pixels) -> Pixels {
+    room - name.min(size::control_l() * 4.)
 }
 
 /// How wide it is, once it is open.
@@ -192,13 +206,28 @@ impl Shell {
         (!standing.is_empty()).then_some(standing)
     }
 
-    /// The few words beside the name of the workspace.
-    pub(super) fn standing_short(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    /// The few words beside the name of the workspace, and how wide they are.
+    /// The longest form that has room is taken.
+    pub(super) fn standing_short(
+        &self,
+        room: Pixels,
+        name: Pixels,
+        cx: &mut Context<Self>,
+    ) -> Option<(Pixels, AnyElement)> {
         if self.is_today() || self.store.link.private {
             return None;
         }
         let standing = self.standing()?;
-        let (waits, short) = standing.short();
+        let (waits, forms) = standing.short();
+        let mut around = space::s8() * 2.;
+        if waits {
+            around += size::dot() + space::s6();
+        }
+        let (short, across) = forms.into_iter().find_map(|words| {
+            let words = SharedString::from(words);
+            let across = Name::seen(&words, text::small(), Pixels::MAX, cx).1 + around;
+            (across <= share(room, name)).then_some((words, across))
+        })?;
         let look = cx.look();
         let (high, body) = self.standing_body(&standing, &look, cx);
         let pill = move |open: bool, press: zephium_ui::parts::Handler| {
@@ -207,12 +236,14 @@ impl Shell {
                 .role(gpui::Role::Button)
                 .aria_label(short.clone())
                 .aria_expanded(open)
+                .tab_index(0)
+                .focus_visible(|el| el.shadow(look.focus_shadow()))
                 .flex()
                 .flex_none()
                 .items_center()
                 .gap(space::s6())
                 .h(size::control_s())
-                .max_w(size::peek())
+                .w(across)
                 .px(space::s8())
                 .rounded_full()
                 .cursor_pointer()
@@ -221,7 +252,7 @@ impl Shell {
                 .when(waits, |el| el.child(dot(&look)))
                 .step(text::small())
                 .text_color(look.ink.secondary)
-                .child(div().min_w_0().one_line().child(short))
+                .child(div().flex_none().whitespace_nowrap().child(short))
                 .on_click(move |_, w, cx| press(w, cx))
         };
         let opens = Opens::new(
@@ -231,7 +262,7 @@ impl Shell {
         );
         #[cfg(any(test, all(debug_assertions, feature = "check-app")))]
         let opens = opens.asked(self.work.unfolds);
-        Some(opens.into_any_element())
+        Some((across, opens.into_any_element()))
     }
 
     fn standing_body(
@@ -312,7 +343,12 @@ impl Shell {
     }
 
     fn standing_need(&self, i: usize, need: &Need, look: &Look, cx: &mut Context<Self>) -> Div {
-        let answers = need.answers.iter().enumerate().rev();
+        // What a program asks is answered where its task is.
+        let there = need.opens.clone().filter(|_| need.asked.is_some());
+        let mut answers = need.answers.clone();
+        answers
+            .extend(there.map(|act| ("Answer".into(), zephium_ui::parts::ButtonKind::Usual, act)));
+        let answers = answers.iter().enumerate().rev();
         let answers: Vec<_> = answers
             .map(|(j, (name, kind, act))| {
                 let (shell, act) = (cx.weak_entity(), act.clone());
@@ -327,11 +363,9 @@ impl Shell {
         let words = |words: SharedString, step, ink| {
             div().step(step).text_color(ink).line_clamp(2).child(words)
         };
-        let about = if need.about.is_empty() {
-            "Waits for you".into()
-        } else {
-            need.about.clone()
-        };
+        let about = [&need.about, &need.over];
+        let about = about.into_iter().find(|about| !about.is_empty());
+        let about = about.cloned().unwrap_or_else(|| "Waits for you".into());
         div()
             .flex()
             .flex_col()
@@ -363,6 +397,10 @@ impl Shell {
         let mark = work::mark(&self.doer_face(&job.doer), job.at, size::icon_m(), look);
         self.standing_row(mark, job.title.clone(), job.line.clone(), look)
             .id(SharedString::from(format!("standing-job-{id}")))
+            .role(gpui::Role::Button)
+            .aria_label(format!("{}, {}", job.title, job.line))
+            .tab_index(0)
+            .focus_visible(|el| el.shadow(look.focus_shadow()))
             .on_click(cx.listener(move |s, _, w, cx| s.open_work(id, w, cx)))
             .into_any_element()
     }
@@ -384,6 +422,10 @@ impl Shell {
                     .child(when)
             }))
             .id(SharedString::from(format!("standing-task-{id}")))
+            .role(gpui::Role::Button)
+            .aria_label(task.title.clone())
+            .tab_index(0)
+            .focus_visible(|el| el.shadow(look.focus_shadow()))
             .on_click(cx.listener(move |s, _, w, cx| s.need_act(&Act::Task(id), w, cx)))
             .into_any_element()
     }

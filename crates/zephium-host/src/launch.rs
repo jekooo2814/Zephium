@@ -1,5 +1,6 @@
 //! Single-instance admission. A separate endpoint from the agent protocol.
 //! No command-line switches or page commands cross this channel.
+pub mod legacy;
 use crate::ProfileDirectory;
 use anyhow::{ensure, Context, Result};
 use async_channel::Sender;
@@ -14,9 +15,24 @@ use zephium_control::{
 };
 use zephium_core::navigation::{external_target, MAX_EXTERNAL_TARGETS, MAX_URL_BYTES};
 
+/// What a start shows once it has waited for the closing program.
+#[cfg(windows)]
+pub type Notice<'a> =
+    &'a (dyn Fn() -> std::pin::Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync);
+
 static VERSION: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
 pub(crate) fn version() -> Option<&'static str> {
     VERSION.get().copied()
+}
+
+/// The OS registration follows the installed app. Control, credentials and
+/// profile directories stay in the 2.0 namespace, including on rollback.
+pub fn bundle_identifier() -> &'static str {
+    if cfg!(debug_assertions) {
+        Identity::DEV.identifier()
+    } else {
+        "app.zephium"
+    }
 }
 
 pub fn identifier() -> &'static str {
@@ -27,13 +43,22 @@ pub fn identifier() -> &'static str {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub enum Target {
     Page(url::Url),
     File(PathBuf),
 }
 
-fn target(raw: &str) -> Option<Target> {
+impl std::fmt::Debug for Target {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::File(_) => "File",
+            Self::Page(_) => "Page",
+        })
+    }
+}
+
+pub(crate) fn target(raw: &str) -> Option<Target> {
     if raw.len() > MAX_URL_BYTES || raw.chars().any(char::is_control) {
         return None;
     }
@@ -74,6 +99,13 @@ pub enum Request {
     /// Closes everything this profile has open, so it can be removed.
     CloseProfile(Option<u64>, zephium_core::ids::ProfileId),
     Show(Vec<Target>),
+    FromApp(Vec<Target>, crate::profiles::LinkSource),
+    MoveLink {
+        profile: zephium_core::ids::ProfileId,
+        url: Box<url::Url>,
+        sender: Option<crate::profiles::LinkSource>,
+        opened: tokio::sync::oneshot::Sender<bool>,
+    },
     QuitCheck,
 }
 pub fn open(inputs: Vec<String>) -> Request {
@@ -100,7 +132,11 @@ const WAIT: Duration = Duration::from_secs(5);
 const LIMIT: usize = 1024 * 1024;
 
 impl Instance {
-    pub async fn start(temporary: bool, version: &'static str) -> Result<Option<Self>> {
+    pub async fn start(
+        temporary: bool,
+        version: &'static str,
+        #[cfg(windows)] notice: Notice<'_>,
+    ) -> Result<Option<Self>> {
         let _ = VERSION.set(version);
         let check = temporary
             .then(|| std::env::var("ZEPHIUM_BUNDLE_CHECK").ok())
@@ -123,7 +159,7 @@ impl Instance {
                 crate::default_browser::windows::claim(if cfg!(debug_assertions) {
                     "Zephium2Dev"
                 } else {
-                    "Zephium2"
+                    "Zephium"
                 });
                 tokio::task::spawn_blocking(crate::default_browser::windows::repair);
             }
@@ -165,14 +201,15 @@ impl Instance {
                 identifier(),
                 check.as_deref().unwrap_or_default()
             ))?;
-            let files = ControlFiles::open(root.join("launch"), true)?;
             let Some(task) = listen(
                 id,
-                files,
+                &root,
                 version,
                 send.clone(),
                 check.is_some(),
                 if quit { None } else { Some(&inputs) },
+                #[cfg(windows)]
+                notice,
             )
             .await?
             else {
@@ -196,6 +233,16 @@ const ACCEPTED: u8 = 1;
 const CLOSING: u8 = 2;
 const MAX_LAUNCHES: usize = 16;
 
+// Only the launch endpoint advertises this handshake. Older clients still
+// send a nonzero length first. No request crosses the pipe before READY.
+#[cfg(windows)]
+const PROBE_VERSION: &str = "+open2";
+#[cfg(windows)]
+const READY: u8 = 3;
+
+#[cfg(all(windows, debug_assertions))]
+pub static CHECK_WAITING: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
 enum Admission {
     Owner(Listener),
     Delivered,
@@ -208,6 +255,7 @@ async fn admit(
     id: Identity,
     files: &ControlFiles,
     inputs: Option<&[String]>,
+    #[cfg(windows)] notice: Notice<'_>,
 ) -> Result<Option<Listener>> {
     let end = tokio::time::Instant::now() + crate::cards::MAX_SHUTDOWN + WAIT;
     loop {
@@ -228,6 +276,25 @@ async fn admit(
                     }
                     let bytes = serde_json::to_vec(&inputs)?;
                     ensure!(bytes.len() <= LIMIT);
+                    #[cfg(windows)]
+                    if d.app_version.ends_with(PROBE_VERSION) {
+                        let probe = async {
+                            stream.write_u32(0).await?;
+                            stream.read_u8().await
+                        };
+                        match probe.await {
+                            Ok(READY) => {}
+                            Ok(CLOSING) => return Ok(Admission::Closing(stream)),
+                            Ok(_) => anyhow::bail!("request refused"),
+                            // DisconnectNamedPipe can discard the shutdown
+                            // reply on exit. We still own the unsent request.
+                            Err(_) => {
+                                drop(stream);
+                                tokio::time::sleep(Duration::from_millis(40)).await;
+                                continue;
+                            }
+                        }
+                    }
                     stream.write_u32(bytes.len() as u32).await?;
                     stream.write_all(&bytes).await?;
                     // A missing reply cannot distinguish a lost request from
@@ -252,9 +319,15 @@ async fn admit(
             Admission::Closing(stream) => stream,
         };
         let mut byte = [0];
-        let released = tokio::time::timeout_at(end, stream.read(&mut byte))
-            .await
-            .context("the previous window did not finish closing")?;
+        let release = tokio::time::timeout_at(end, stream.read(&mut byte));
+        #[cfg(windows)]
+        let Some(released) = while_closing(release, notice).await
+        else {
+            return Ok(None);
+        };
+        #[cfg(not(windows))]
+        let released = release.await;
+        let released = released.context("the previous window did not finish closing")?;
         match released {
             Ok(0) => (),
             #[cfg(windows)]
@@ -273,17 +346,75 @@ async fn admit(
     }
 }
 
+// Only a confirmed CLOSING owns a notice. Drop it before attempting to bind
+// or forward, while the request is still ours to cancel without ambiguity.
+#[cfg(windows)]
+async fn while_closing<T>(release: impl Future<Output = T>, notice: Notice<'_>) -> Option<T> {
+    tokio::select! {
+        biased;
+        result = release => Some(result),
+        () = async {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            notice().await
+        } => None,
+    }
+}
+
+async fn hold_launch(
+    mut stream: transport::BoxStream,
+    waiting: &mut Vec<transport::BoxStream>,
+    _check: bool,
+) -> Result<()> {
+    ensure!(waiting.len() < MAX_LAUNCHES, "too many waiting launches");
+    stream.write_u8(CLOSING).await?;
+    stream.flush().await?;
+    waiting.push(stream);
+    #[cfg(all(windows, debug_assertions))]
+    if _check {
+        CHECK_WAITING.notify_one();
+    }
+    Ok(())
+}
+
 async fn listen(
     id: Identity,
-    files: ControlFiles,
+    root: &Path,
     version: &str,
     send: Sender<Request>,
     check: bool,
     inputs: Option<&[String]>,
+    #[cfg(windows)] notice: Notice<'_>,
 ) -> Result<Option<tokio::task::JoinHandle<()>>> {
-    let Some(mut listener) = admit(id, &files, inputs).await? else {
+    let files = ControlFiles::open(root.join("launch"), true)?;
+    let Some(mut listener) = admit(
+        id,
+        &files,
+        inputs,
+        #[cfg(windows)]
+        notice,
+    )
+    .await?
+    else {
         return Ok(None);
     };
+    #[cfg(windows)]
+    {
+        // On unclean exit the pipe can disappear before the writer handle.
+        // Keep the new endpoint exclusive, but accept nothing and leave page
+        // storage alone until the previous writer releases the directory.
+        let until = tokio::time::Instant::now() + WAIT;
+        loop {
+            match zephium_store::lock_legacy_store(root) {
+                Ok(_) => break,
+                Err(zephium_store::StoreOpenError::AlreadyOpen)
+                    if tokio::time::Instant::now() < until =>
+                {
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
     // Queue the winner's own addresses before another client can fill the queue.
     if let Some(inputs) = inputs.filter(|items| !items.is_empty()) {
         send.try_send(open(inputs.to_vec()))?;
@@ -293,9 +424,15 @@ async fn listen(
         endpoint: listener.endpoint().into(),
         pid: std::process::id(),
         exe: std::env::current_exe()?.canonicalize()?,
+        #[cfg(windows)]
+        app_version: format!("{version}{PROBE_VERSION}"),
+        #[cfg(not(windows))]
         app_version: version.to_owned(),
         profiles: vec![],
     })?;
+    // listen is entered on the UI thread, but the listener runs on a
+    // worker. Capture the UI gate before spawning, never the worker's TLS.
+    let views = zephium_engine::ViewConstruction::current();
     Ok(Some(tokio::spawn(async move {
         let mut waiting = Vec::new();
         loop {
@@ -305,6 +442,16 @@ async fn listen(
             };
             let _ = tokio::time::timeout(WAIT, async {
                 let n = stream.read_u32().await? as usize;
+                #[cfg(windows)]
+                let n = if n == 0 {
+                    if send.is_closed() {
+                        return hold_launch(stream, &mut waiting, check).await;
+                    }
+                    stream.write_u8(READY).await?;
+                    stream.read_u32().await? as usize
+                } else {
+                    n
+                };
                 ensure!(n <= LIMIT);
                 let mut bytes = vec![0; n];
                 stream.read_exact(&mut bytes).await?;
@@ -314,7 +461,16 @@ async fn listen(
                     None if check => Request::QuitCheck,
                     _ => anyhow::bail!("invalid launch request"),
                 };
-                match send.try_send(request) {
+                // QuitCheck only requests a quit. The desktop may still be
+                // waiting for an answer or for the first policy receipts.
+                let sent = if matches!(request, Request::QuitCheck)
+                    && !crate::documents::PdfInput::any_edited()
+                {
+                    views.accept_quit(|| send.try_send(request))
+                } else {
+                    send.try_send(request)
+                };
+                match sent {
                     Ok(()) => {
                         stream.write_u8(ACCEPTED).await?;
                         stream.flush().await?;
@@ -324,10 +480,7 @@ async fn listen(
                         let _ = stream.read_u8().await;
                     }
                     Err(async_channel::TrySendError::Closed(_)) => {
-                        ensure!(waiting.len() < MAX_LAUNCHES, "too many waiting launches");
-                        stream.write_u8(CLOSING).await?;
-                        stream.flush().await?;
-                        waiting.push(stream);
+                        return hold_launch(stream, &mut waiting, check).await;
                     }
                     Err(async_channel::TrySendError::Full(_)) => anyhow::bail!("launch queue full"),
                 }
@@ -371,27 +524,55 @@ pub fn read_file(path: &Path) -> Result<(String, Vec<u8>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    async fn listen(
+        id: Identity,
+        root: &Path,
+        version: &str,
+        send: Sender<Request>,
+        check: bool,
+        inputs: Option<&[String]>,
+    ) -> Result<Option<tokio::task::JoinHandle<()>>> {
+        super::listen(
+            id,
+            root,
+            version,
+            send,
+            check,
+            inputs,
+            #[cfg(windows)]
+            &|| Box::pin(std::future::pending()),
+        )
+        .await
+    }
+
     type Owner = (
         tokio::task::JoinHandle<()>,
         async_channel::Receiver<Request>,
     );
 
     struct Launches {
-        _dir: tempfile::TempDir,
+        dir: tempfile::TempDir,
         id: Identity,
+        #[cfg(windows)]
         files: ControlFiles,
+        #[cfg(windows)]
+        notices: tokio::sync::watch::Sender<()>,
     }
 
     impl Launches {
         fn new(case: &str) -> Self {
             let dir = tempfile::tempdir().unwrap();
+            #[cfg(windows)]
             let files = ControlFiles::open(dir.path().join("launch"), true).unwrap();
             let id =
                 Identity::parse(&format!("app.zephium.{case}-{}", std::process::id())).unwrap();
             Self {
-                _dir: dir,
+                dir,
                 id,
+                #[cfg(windows)]
                 files,
+                #[cfg(windows)]
+                notices: tokio::sync::watch::channel(()).0,
             }
         }
 
@@ -399,7 +580,7 @@ mod tests {
             let (send, requests) = async_channel::bounded(2);
             let task = listen(
                 self.id.clone(),
-                self.files.clone(),
+                self.dir.path(),
                 "test",
                 send,
                 true,
@@ -415,30 +596,66 @@ mod tests {
 
         fn launch(&self, address: &'static str) -> tokio::task::JoinHandle<Result<Option<Owner>>> {
             let id = self.id.clone();
-            let files = self.files.clone();
+            let root = self.dir.path().to_owned();
+            #[cfg(windows)]
+            let notices = self.notices.clone();
             tokio::spawn(async move {
                 let (send, requests) = async_channel::bounded(4);
                 let inputs = [address.to_owned()];
-                Ok(listen(id, files, "test", send, true, Some(&inputs))
-                    .await?
-                    .map(|task| (task, requests)))
+                Ok(super::listen(
+                    id,
+                    &root,
+                    "test",
+                    send,
+                    true,
+                    Some(&inputs),
+                    #[cfg(windows)]
+                    &|| {
+                        let visible = notices.subscribe();
+                        Box::pin(async move {
+                            let _visible = visible;
+                            std::future::pending().await
+                        })
+                    },
+                )
+                .await?
+                .map(|task| (task, requests)))
             })
         }
 
         async fn quit_check(&self) {
             let (send, _requests) = async_channel::bounded(2);
-            assert!(listen(
-                self.id.clone(),
-                self.files.clone(),
-                "test",
-                send,
-                true,
-                None
-            )
-            .await
-            .unwrap()
-            .is_none());
+            assert!(
+                listen(self.id.clone(), self.dir.path(), "test", send, true, None)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
         }
+    }
+
+    #[tokio::test]
+    async fn accepting_quit_seals_native_creation_before_the_ui_picks_up_the_launch() {
+        let launches = Launches::new("quit-admission");
+        let (send, requests) = async_channel::bounded(2);
+        let views = zephium_engine::ViewConstruction::current();
+        let owner = listen(
+            launches.id.clone(),
+            launches.dir.path(),
+            "test",
+            send,
+            true,
+            Some(&["https://last.invalid/".into()]),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(!views.stopping());
+        launches.quit_check().await;
+        assert!(views.stopping());
+        assert!(matches!(requests.try_recv(), Ok(Request::Show(items)) if items.len() == 1));
+        assert!(matches!(requests.try_recv(), Ok(Request::QuitCheck)));
+        owner.abort();
     }
 
     async fn handover(case: &str, addresses: &[&'static str]) {
@@ -454,6 +671,10 @@ mod tests {
         }
         tokio::time::pause();
         tokio::time::advance(Duration::from_secs(10)).await;
+        #[cfg(windows)]
+        tokio::task::yield_now().await;
+        #[cfg(windows)]
+        assert_eq!(launches.notices.receiver_count(), addresses.len());
         tokio::time::resume();
         assert!(
             waiters.iter().all(|w| !w.is_finished()),
@@ -468,6 +689,8 @@ mod tests {
             }
         }
         let (owner, requests) = winner.unwrap();
+        #[cfg(windows)]
+        assert_eq!(launches.notices.receiver_count(), 0);
         let mut received = Vec::new();
         while let Ok(request) = requests.try_recv() {
             let Request::Show(items) = request else {
@@ -486,6 +709,144 @@ mod tests {
     #[tokio::test]
     async fn launch_waits_for_the_closing_owner_and_keeps_its_address() {
         handover("one", &["https://one.invalid/"]).await;
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn quit_between_ready_and_the_address_returns_closing() {
+        let launches = Launches::new("after-ready");
+        let (send, requests) = async_channel::bounded(1);
+        let old = listen(
+            launches.id.clone(),
+            launches.dir.path(),
+            "test",
+            send,
+            true,
+            Some(&[]),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let discovery = launches.files.discovery().unwrap();
+        let mut peer = transport::connect(launches.id.clone(), &discovery)
+            .await
+            .unwrap();
+        peer.write_u32(0).await.unwrap();
+        assert_eq!(peer.read_u8().await.unwrap(), READY);
+        requests.close();
+        let bytes = serde_json::to_vec(&["https://one.invalid/"]).unwrap();
+        peer.write_u32(bytes.len() as u32).await.unwrap();
+        peer.write_all(&bytes).await.unwrap();
+        assert_eq!(peer.read_u8().await.unwrap(), CLOSING);
+        assert!(requests.is_empty());
+        // The socket stays open until the old owner releases its listener.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), peer.read_u8())
+                .await
+                .is_err()
+        );
+        old.abort();
+        let _ = old.await;
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn shutdown_during_the_probe_keeps_the_unsent_request() {
+        let launches = Launches::new("probe-exit");
+        let mut old = Listener::bind(launches.id.clone()).await.unwrap();
+        launches
+            .files
+            .publish(&Discovery {
+                protocol: zephium_control::wire::PROTOCOL,
+                endpoint: old.endpoint().into(),
+                pid: std::process::id(),
+                exe: std::env::current_exe().unwrap().canonicalize().unwrap(),
+                app_version: format!("test{PROBE_VERSION}"),
+                profiles: vec![],
+            })
+            .unwrap();
+        let address = "https://one.invalid/";
+        let waiter = launches.launch(address);
+        let (mut client, _) = tokio::time::timeout(WAIT, old.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(client.read_u32().await.unwrap(), 0);
+        drop(client);
+        drop(old);
+        let (owner, requests) = waiter.await.unwrap().unwrap().unwrap();
+        let Request::Show(items) = requests.try_recv().unwrap() else {
+            panic!("lost link")
+        };
+        assert_eq!(items, [target(address).unwrap()]);
+        assert!(requests.is_empty());
+        owner.abort();
+        let _ = owner.await;
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_free_pipe_cannot_admit_a_launch_while_the_store_is_locked() {
+        let launches = Launches::new("writer-exit");
+        let writer = std::fs::File::create_new(launches.dir.path().join(".store-lock")).unwrap();
+        writer.try_lock().unwrap();
+        let (send, requests) = async_channel::bounded(2);
+        let address = "https://waiting.invalid/";
+        let inputs = [address.to_owned()];
+        let start = listen(
+            launches.id.clone(),
+            launches.dir.path(),
+            "test",
+            send,
+            true,
+            Some(&inputs),
+        );
+        tokio::pin!(start);
+        assert!(tokio::time::timeout(Duration::from_millis(100), &mut start)
+            .await
+            .is_err());
+        assert!(requests.is_empty());
+        assert!(launches.files.discovery().is_err());
+        drop(writer);
+        let owner = start.await.unwrap().unwrap();
+        let Request::Show(items) = requests.try_recv().unwrap() else {
+            panic!("missing pending address");
+        };
+        assert_eq!(items, [target(address).unwrap()]);
+        assert!(requests.is_empty());
+        owner.abort();
+        let _ = owner.await;
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn an_empty_relaunch_waits_and_opens_its_own_window() {
+        let launches = Launches::new("empty-reopen");
+        let old = launches.closing().await;
+        let (send, requests) = async_channel::bounded(1);
+        let start = listen(
+            launches.id.clone(),
+            launches.dir.path(),
+            "test",
+            send,
+            true,
+            Some(&[]),
+        );
+        tokio::pin!(start);
+        tokio::select! {
+            biased;
+            _ = &mut start => panic!("a closing owner accepted the new window"),
+            _ = launches.quit_check() => {}
+        }
+        old.abort();
+        let _ = old.await;
+        let owner = start
+            .await
+            .unwrap()
+            .expect("new start owns its initial window");
+        assert!(requests.is_empty(), "do not add a duplicate window");
+        owner.abort();
+        let _ = owner.await;
     }
 
     #[cfg(windows)]
@@ -542,8 +903,25 @@ mod tests {
         assert!(!waiter.is_finished());
         tokio::time::advance(Duration::from_secs(6)).await;
         assert!(matches!(waiter.await, Ok(Err(_))));
+        #[cfg(windows)]
+        assert_eq!(launches.notices.receiver_count(), 0);
         owner.abort();
         let _ = owner.await;
+    }
+    #[cfg(windows)]
+    #[tokio::test(start_paused = true)]
+    async fn a_fast_release_never_shows_and_closing_the_notice_cancels_the_wait() {
+        let short = tokio::time::sleep(Duration::from_millis(1999));
+        assert_eq!(
+            while_closing(short, &|| panic!("early notice")).await,
+            Some(())
+        );
+        let start = tokio::time::Instant::now();
+        assert_eq!(
+            while_closing(std::future::pending::<()>(), &|| Box::pin(async {})).await,
+            None
+        );
+        assert_eq!(start.elapsed(), Duration::from_secs(2));
     }
 
     #[tokio::test]
@@ -556,10 +934,14 @@ mod tests {
         launches.quit_check().await;
     }
     #[test]
-    fn bundle_and_storage_use_the_same_isolated_identities() {
+    fn stable_bundle_continues_one_but_storage_and_credentials_stay_isolated() {
         let settings: serde_json::Value =
             serde_json::from_str(include_str!("../../../packaging/release.json")).unwrap();
-        assert_eq!(settings["identifier"], Identity::STABLE.identifier());
+        assert_eq!(
+            settings["identifier"],
+            zephium_credentials::RELEASE_IDENTITY
+        );
+        assert_eq!(settings["storageIdentifier"], Identity::STABLE.identifier());
         assert_eq!(
             settings["developmentIdentifier"],
             Identity::DEV.identifier()
@@ -578,6 +960,9 @@ mod tests {
             "javascript:alert(1)",
             "https://ipc.localhost/",
             "http://user:pass@example.org",
+            "https://user@example.org",
+            "zephium://settings",
+            &format!("https://example.org/{}", "a".repeat(MAX_URL_BYTES)),
             "file://share/doc",
             "file:///tmp/%00",
             "relative.txt",
@@ -603,22 +988,33 @@ mod tests {
     #[tokio::test]
     async fn second_instance_forwards_to_verified_peer() {
         let tmp = tempfile::tempdir().unwrap();
-        let files = || ControlFiles::open(tmp.path().join("launch"), true).unwrap();
         let id = Identity::parse(&format!("app.zephium.test-{}", std::process::id())).unwrap();
         let (send, rx) = async_channel::bounded(2);
-        let task = listen(id.clone(), files(), "test", send.clone(), false, Some(&[]))
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(
-            listen(id.clone(), files(), "test", send.clone(), false, Some(&[]))
-                .await
-                .unwrap()
-                .is_none()
-        );
+        let task = listen(
+            id.clone(),
+            tmp.path(),
+            "test",
+            send.clone(),
+            false,
+            Some(&[]),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(listen(
+            id.clone(),
+            tmp.path(),
+            "test",
+            send.clone(),
+            false,
+            Some(&[])
+        )
+        .await
+        .unwrap()
+        .is_none());
         assert!(matches!(rx.recv().await, Ok(Request::NewWindow)));
         let urls = vec!["https://example.org/".into(), "data:,hi".into()];
-        assert!(listen(id, files(), "test", send, false, Some(&urls))
+        assert!(listen(id, tmp.path(), "test", send, false, Some(&urls))
             .await
             .unwrap()
             .is_none());

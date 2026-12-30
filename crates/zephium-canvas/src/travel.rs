@@ -58,13 +58,17 @@ impl Travel {
 
     pub fn timed(from: Place, to: Place, duration: Duration) -> Self {
         Self {
-            timed: Some((from, Instant::now(), duration)),
+            timed: Some((from, crate::clock::now(), duration)),
             ..Self::new(to, None)
         }
     }
 
     pub fn to(&self) -> Place {
         self.to
+    }
+
+    pub fn heading(&mut self) -> &mut Place {
+        &mut self.to
     }
 
     /// Moves on from `at` to `now`. Says where it is and whether it is there.

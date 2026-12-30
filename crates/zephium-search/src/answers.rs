@@ -1,14 +1,20 @@
 mod calculation;
 mod conversion;
 mod definition;
+mod flight;
+mod market;
 mod meet;
 mod panel;
 mod pictures;
+mod place;
 mod product;
 mod question;
 mod story;
+mod table;
 mod time;
+mod translation;
 mod video;
+mod ware;
 mod weather;
 
 use crate::{address, check_results_url, Error, ResultsPage, Wall};
@@ -19,13 +25,20 @@ use zephium_core::search::SearchEngine;
 pub use calculation::Calculation;
 pub use conversion::{Conversion, ConversionKind};
 pub use definition::Definition;
+pub use flight::{leads_on, Flight, Flights};
+pub use market::Market;
 pub use meet::{Meet, Side};
+pub(crate) use panel::is_house;
 pub use panel::{Fact, Panel, PanelKind, Person, Spot, Watch};
 pub use pictures::Seen;
+pub use place::Place;
 pub use product::{Offer, Product};
 pub use story::TopStory;
+pub use table::{Table, TableRow};
 pub use time::LocalTime;
+pub use translation::Translation;
 pub use video::Video;
+pub use ware::Ware;
 pub use weather::{Blow, Day, Hour, Sky, TemperatureUnit, Weather};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -35,13 +48,21 @@ pub enum Answer {
     Conversion(Conversion),
     Calculation(Calculation),
     Definition(Definition),
+    Translation(Translation),
+    Flights(Flights),
+    Places(Vec<Place>),
+    Wares(Vec<Ware>),
     Panel(Box<Panel>),
     Product(Product),
     Video(Video),
     TopStory(TopStory),
     Pictures(Vec<Seen>),
     Meets(Vec<Meet>),
+    Market(Market),
+    Table(Table),
     RelatedQuestion(String),
+    /// The words the engine searched for in place of those it was given.
+    Instead(String),
 }
 
 impl Answer {
@@ -56,7 +77,12 @@ impl Answer {
                 | Self::Conversion(_)
                 | Self::Calculation(_)
                 | Self::Definition(_)
+                | Self::Translation(_)
+                | Self::Flights(_)
+                | Self::Places(_)
                 | Self::Meets(_)
+                | Self::Market(_)
+                | Self::Table(_)
                 | Self::Panel(_)
         )
     }
@@ -96,7 +122,7 @@ pub fn read_answers(page: &ResultsPage, query: &str) -> crate::Result<Vec<Answer
     let Some((json, rest)) = tail.split_once("-->") else {
         return Ok(Vec::new());
     };
-    if json.len() > 64 * 1024
+    if json.len() > 128 * 1024
         || json.contains(['<', '>'])
         || !(rest.is_empty() || rest.starts_with("<!--outline:") && rest.ends_with("-->"))
     {
@@ -143,13 +169,20 @@ fn read(row: &Value, query: &str) -> Option<Answer> {
         "currency" => Answer::Conversion(conversion::read(row, ConversionKind::Currency)?),
         "sum" => Answer::Calculation(calculation::read(row)?),
         "definition" => Answer::Definition(definition::read(row)?),
+        "translation" => Answer::Translation(translation::read(row)?),
+        "flights" => Answer::Flights(flight::read(row)?),
+        "places" => Answer::Places(place::read(row)?),
+        "goods" => Answer::Wares(ware::read(row)?),
         "panel" => Answer::Panel(Box::new(panel::read(row)?)),
         "product" => Answer::Product(product::read(row)?),
         "video" => Answer::Video(video::read(row)?),
         "story" => Answer::TopStory(story::read(row)?),
         "matches" => Answer::Meets(meet::read(row)?),
+        "market" => Answer::Market(market::read(row)?),
+        "table" => Answer::Table(table::read(row, query)?),
         "pictures" => Answer::Pictures(pictures::read(row)?),
         "question" => Answer::RelatedQuestion(question::read(row)?),
+        "instead" => Answer::Instead(text(row, "words", 512)?),
         _ => return None,
     })
 }

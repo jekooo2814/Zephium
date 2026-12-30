@@ -1,6 +1,6 @@
 const jsonText = JSON.stringify;
 const noPrototype = Object.setPrototypeOf;
-function answerSnapshot(find, listed, sized) {
+function answerSnapshot(find, listed, sized, thumb, siteMark) {
   const hidden = hiddenText + ',#tads,#tadsb,[data-text-ad],[data-ad-client],.uEierd,.commercial-unit-desktop-top,a[rel~="sponsored"],[data-type="ad"],[aria-label="Sponsored"],[aria-label="Sponsorisé"],[aria-label="Annonces"],[aria-label="AI Overview"],[data-attrid="wa:/description"]';
   const visible = (el) => el && !within(el, hidden);
   const field = (el, size = 160) => {
@@ -39,6 +39,10 @@ function answerSnapshot(find, listed, sized) {
     return result;
   };
   const search = find("#search, #rso, main");
+  // It searched for other words than these, and says so above the rows.
+  const instead = field(find("#fprsl"), 512) ||
+    field(find('#topstuff [role="heading"] + a[href^="/search?"]'), 512);
+  if (instead) add({ kind: "instead", words: instead });
   const oneVisible = (root, selector) => {
     if (!root) return;
     const nodes = apply(many, root, [selector]);
@@ -90,9 +94,10 @@ function answerSnapshot(find, listed, sized) {
       const hour = noPrototype({ at: said[4], temperature: said[1] }, null);
       const rain = apply(test, /^(\d{1,3})\s*%\s+(.*)$/, [label(apply(item, wet, [hours.length]))]);
       if (rain && rain[2] === said[3]) hour.rain = rain[1];
-      const blow = apply(item, blown, [blows]);
+      let blow = apply(item, blown, [blows]);
+      while (blow && !visible(blow) && blows < 192) blow = apply(item, blown, [++blows]);
       const wind = apply(test, /^(\d{1,3}\s*(?:mph|km\/h|m\/s))\s.*?(\S+\s+\d{1,2}(?::\d\d)?(?:\s*[ap]m)?)$/i,
-        [label(select(blow, ".wob_t"))]);
+        [label(oneVisible(blow, ".wob_t"))]);
       if (wind && wind[2] === said[3]) {
         blows++;
         hour.wind = wind[1];
@@ -160,7 +165,7 @@ function answerSnapshot(find, listed, sized) {
   if (visible(clock)) {
     const box = within(clock, ".vk_c,.kp-wholepage,.xpdopen,[data-attrid=local_time]");
     const heading = read(box, ".vk_gy.vk_sh,[data-attrid=location],[role=heading]");
-    const place = heading && apply(test, /^(?:Time in|Czas (?:lokalny )?(?:w|we)|Ortszeit in|Heure (?:locale )?[àa])\s+(.+)$/i, [heading]);
+    const place = heading && apply(test, /^(?:Time in|Hora (?:local )?en|Czas (?:lokalny )?(?:w|we)|Ortszeit in|Heure (?:locale )?[àa])\s+(.+)$/i, [heading]);
     if (place) add({
       kind: "time", clock: read(box, ".vk_bk.dDoNo,[data-attrid=time],time[role=timer],[role=timer]", 24),
       date: read(box, ".vk_gy.vk_sh + div,.vk_gy.vk_sh ~ .vk_gy,time"),
@@ -201,6 +206,81 @@ function answerSnapshot(find, listed, sized) {
       to_unit: read(currency, ".MWvIVe[role],.DFlfde ~ .MWvIVe,.SwHCTb + span,[data-attrid=to_unit]", 96),
     });
   }
+  // A price with what it did today and a day's line. A share has it under its
+  // name, a coin in a box that also changes money, and a pair of moneys that
+  // was asked as a sum is answered as one already.
+  const stock = find("[data-attrid=Price]");
+  const quoted = stock || (!visible(currency) && find("[data-attrid=Converter]"));
+  if (visible(quoted)) {
+    const box = within(quoted, ".EyBRub,[id^=knowledge-finance],[id^=crypto-updatable]") || quoted;
+    // The change is drawn for the eye and said to a voice in other words.
+    const drawn = (selector) => {
+      const part = select(box, selector);
+      return (part && words(part, 32, null, unseen)) || undefined;
+    };
+    const price = read(quoted, "[jsname=L3mUVe],.pclqee", 32);
+    const percent = drawn("[jsname=rfaVEf]");
+    if (price && percent) {
+      const at = select(box, "[jsname=ihIZgd]");
+      // The first line is the day itself, and what traded after it is another.
+      const path = select(box, "svg.uch-psvg path.range-normal-line") ||
+        select(box, "svg.uch-psvg path[stroke]");
+      const shape = path && attribute(path, "d");
+      add({
+        kind: "market", price, percent, change: drawn("[jsname=SwWl3d],[jsname=qRSVye]"),
+        unit: read(quoted, "[jsname=T3Us2d],.pclqee + span", 12),
+        when: at ? field(apply(parent, at, []), 64) : read(box, ".ciceSb > span", 64),
+        facts: list(box, "tr", 12, (row) => ({
+          label: read(row, "td", 48), value: read(row, "td + td", 32),
+        })),
+        line: shape && shape.length <= 16384 ? shape : undefined,
+        frame: shape ? attribute(within(path, "svg"), "viewBox") : undefined,
+      });
+    }
+  }
+  // Standings: a head of short names, and a row for each that names itself.
+  const standings = apply(many, find("html"), ["table:has(th [aria-hidden]):has(tr[aria-label])"]);
+  for (let i = 0, kept = 0; kept < 2 && i < 8; i++) {
+    const table = apply(item, standings, [i]);
+    if (!table) break;
+    if (!visible(table)) continue;
+    // Each column is drawn short and told whole, so only what is drawn counts.
+    const heads = apply(many, table, ["th"]);
+    let at = -1;
+    const columns = noPrototype([], null);
+    const rows = list(table, "tr[aria-label]", 20, (row) => {
+      const name = prop(row, "aria-label", 96);
+      const cells = apply(many, row, ["td"]);
+      for (let j = 0; at < 0 && j < 4; j++)
+        if (field(apply(item, cells, [j]), 96) === name) at = j;
+      if (!name || at < 0 || field(apply(item, cells, [at]), 96) !== name) return;
+      const values = noPrototype([], null);
+      for (let j = at + 1; j < 24 && j < at + 17; j++) {
+        if (!apply(item, heads, [j])) break;
+        values[values.length] = field(apply(item, cells, [j]), 16) || "";
+      }
+      const img = select(row, "img");
+      const source = img ? attribute(img, "data-src") || attribute(img, "src") : "";
+      return {
+        name, values, place: field(apply(item, cells, [at - 1]), 4),
+        badge: apply(test, /^\/\/ssl\./, [source]) ? "https:" + source : photo(img),
+        own: apply(matches, row, [".imso-medium-font"]) || undefined,
+      };
+    });
+    if (at < 0 || rows.length < 2) continue;
+    for (let j = at + 1; j < 24 && j < at + 17; j++) {
+      const head = apply(item, heads, [j]);
+      if (!head) break;
+      const short = select(head, "[aria-hidden=true]");
+      columns[columns.length] = (short ? words(short, 16, null, unseen) : field(head, 16)) || "";
+    }
+    const widget = within(table, ".rG2Aze,[data-attrid=TLOsrpMatchStandings]");
+    add({
+      kind: "table", columns, rows,
+      name: read(widget, "[role=tab][aria-selected=true]", 96),
+    });
+    kept++;
+  }
   const quantity = find("#search .vk_c_dct");
   const unit = find("#NotFQb,#search [data-attrid=unit_converter]") || (quantity && within(quantity, ".vk_c"));
   if (visible(unit)) {
@@ -224,6 +304,20 @@ function answerSnapshot(find, listed, sized) {
       kind: "definition", word: field(dictionary, 128),
       part: read(entry, ".YrbPuc,[data-dobid=pos]", 64),
       meanings: list(entry, '[data-dobid="dfn"]', 8, (part) => ({ text: field(part, 1024) })),
+    });
+  }
+  // Words in another language, and the others that can stand for them.
+  const translated = find("#tw-target-text");
+  if (visible(translated)) {
+    const box = within(translated, "#tw-container,#tw-main") || translated;
+    add({
+      kind: "translation", said: read(translated, "span", 1024),
+      asked: read(box, "#tw-source-text-ta", 1024),
+      sound: field(select(box, "#tw-target-rmn.tw-data-text"), 1024),
+      language: read(box, ".target-language", 48),
+      others: list(box, ".tw-bilingual-entry", 8, (one) => ({
+        said: read(one, "[lang]", 128), means: read(one, "[lang] ~ [lang],span ~ div", 256),
+      })),
     });
   }
   const match = find("#search .imso_mh__ma-sc-cont");
@@ -262,6 +356,57 @@ function answerSnapshot(find, listed, sized) {
     };
   });
   if (meets.length) add({ kind: "matches", all: meets });
+  // Flights between two towns: who flies, how long and from what price. The
+  // days they are for stand in their address.
+  const flights = list(search, 'a[href*="/travel/flights?"]:has(.oYQBg)', 6, (one) => ({
+    url: prop(one, "href"), line: joined(parts(select(one, ".oYQBg"), 160), 160),
+    time: read(one, ".PtB31", 24), price: read(one, ".YK0p7d", 48),
+    logo: attribute(select(one, ".oYQBg img"), "src") || undefined,
+  }));
+  // Those are filled in only once somebody sees them. The airlines' own pages
+  // stand under them from the start.
+  const sold = flights.length ? flights : list(search, 'a[href^="https://www.google.com/travel/clk/"]:has(.ZhosBf):has(.oYQBg)', 6, (one) => {
+    const rows = apply(many, one, [".oYQBg"]);
+    return {
+      url: prop(one, "href"), airline: read(one, ".ZhosBf", 96), price: read(one, ".YK0p7d", 48),
+      line: field(apply(item, rows, [0])), site: field(apply(item, rows, [1]), 96),
+      logo: listed(attribute(select(one, "img"), "id")) || siteMark(select(one, "img")) || undefined,
+    };
+  });
+  if (sold.length) add({ kind: "flights", all: sold });
+  // Places near by. What stands under the name of each has no names of its
+  // own, so it comes as it is, line by line. Pages that sell something look
+  // the same, but none of them opens where it is.
+  const near = "[role=button]:has(.ZhosBf):has(.oYQBg)";
+  const spots = list(search, select(search, near) ? ":is(a[href],[role=button]):has(.ZhosBf):has(.oYQBg)" : near, 6, (one) => {
+    const said = noPrototype([], null);
+    const rows = apply(many, one, [".oYQBg"]);
+    for (let i = 0; i < 4; i++) {
+      const row = apply(item, rows, [i]);
+      const line = row && joined(parts(row, 256, null, unseen + ",.z3HNkc"), 256);
+      if (line) said[said.length] = line;
+    }
+    const img = select(one, ".uhHOwf img"), whole = photo(img) || thumb(img);
+    return { name: read(one, ".ZhosBf", 160), said, picture: whole && whole.length <= 12288 ? whole : undefined };
+  });
+  if (spots.length) add({ kind: "places", all: spots });
+  // What the engine knows to be sold under these words, by itself and unpaid.
+  // It inlines the first pictures and keeps the others. All but the name is
+  // hidden from a voice, which hears it in one sentence.
+  const goods = list(search, "[data-pv-entrypoint]:has(.gkQHve)", 6, (one) => {
+    const seen = (selector) => {
+      const part = select(one, selector);
+      return (part && joined(parts(part, 48, null, unseen), 48)) || undefined;
+    };
+    const img = select(one, "img.HsbbGb"), source = attribute(img, "data-src") || attribute(img, "src");
+    const whole = source.length <= 8192 && apply(test, /^(?:https:|data:image\/(?:jpeg|png|webp);)/, [source]);
+    return {
+      name: read(one, ".gkQHve", 256), price: seen(".lmQWe"), note: seen(".FG68Ac"),
+      rating: seen(".yi40Hd"), raters: seen(".RDApEe"),
+      picture: (whole ? source : listed(attribute(img, "id")) || thumb(img)) || undefined,
+    };
+  });
+  if (goods.length) add({ kind: "goods", all: goods });
   let panel = find("#rhs .kp-wholepage, #rhs .osrp-blk, #rhs .kp-blk") ||
     oneVisible(find("html"), '#rhs > div:has([data-attrid=title]):has([data-attrid^="kc:/"]),[data-attrid=knowledge_panel]') ||
     oneVisible(search, '[role=region]:has([data-attrid=title]):has([data-attrid^="kc:/"])');
@@ -423,6 +568,6 @@ function answerSnapshot(find, listed, sized) {
   });
   if (!rows.length) return "";
   const json = jsonText(rows);
-  if (json.length > 65536 || apply(test, /[<>]|-->/, [json])) return "";
+  if (json.length > 131072 || apply(test, /[<>]|-->/, [json])) return "";
   return "<!--answers:" + json + "-->";
 }

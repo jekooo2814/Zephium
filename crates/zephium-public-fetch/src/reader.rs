@@ -19,8 +19,8 @@ use crate::content::{self, Admission};
 use crate::decode::{Coding, Pipeline};
 use crate::guard::{self, ResolverSlots};
 use crate::limits::{
-    ReaderLimits, MAX_LOCATION_BYTES, MAX_RASTER_BYTES, MAX_REDIRECTS, RESOLVER_SLOTS_PER_READ,
-    SESSION_IDLE_PER_HOST, SESSION_IDLE_TIMEOUT, SNIFF_BYTES,
+    ReaderLimits, MAX_LOCATION_BYTES, MAX_RASTER_BYTES, MAX_REDIRECTS, MAX_RULES_REDIRECTS,
+    RESOLVER_SLOTS_PER_READ, SESSION_IDLE_PER_HOST, SESSION_IDLE_TIMEOUT, SNIFF_BYTES,
 };
 use crate::pacing::Pacing;
 use crate::probe::{ConnectTiming, ReadProbe};
@@ -225,7 +225,9 @@ impl PublicReader {
 
 struct SessionClient {
     client: reqwest::Client,
-    generation: u64,
+    /// The route's generation and the proxy sign-ins'.
+    key: (u64, u64),
+    hop: Route,
 }
 
 struct MapBudget {
@@ -350,9 +352,10 @@ fn build_client(inner: &Inner, route: &Route) -> Result<reqwest::Client, ReadRef
         .connector_layer(ConnectTiming);
     let builder = match route {
         Route::Direct => builder.dns_resolver(inner.policy.resolver(&inner.resolver_slots)),
-        Route::Http { host, .. } => {
+        Route::Http { host, .. } | Route::Socks { host, .. } => {
             let proxy = route
                 .proxy_url()
+                .and_then(|url| crate::sign_in::signed(&url))
                 .and_then(|url| reqwest::Proxy::all(url).ok())
                 .ok_or(ReadRefusal::ProxyUnsupported)?;
             builder.proxy(proxy).dns_resolver(Arc::new(ProxyOnly {
@@ -360,7 +363,7 @@ fn build_client(inner: &Inner, route: &Route) -> Result<reqwest::Client, ReadRef
                 slots: inner.resolver_slots.clone(),
             }))
         }
-        Route::Unsupported => return Err(ReadRefusal::ProxyUnsupported),
+        Route::System(_) | Route::Unsupported => return Err(ReadRefusal::ProxyUnsupported),
     };
     builder.build().map_err(|_| ReadRefusal::Transport)
 }
@@ -407,7 +410,10 @@ fn coding(headers: &HeaderMap) -> Result<Coding, ReadRefusal> {
     }
 }
 
-fn challenged(headers: &HeaderMap) -> bool {
+/// Whether a check stands in place of the page. Some of its keepers name
+/// themselves on every page they let through, so for them it also has to be
+/// refused.
+fn challenged(status: u16, headers: &HeaderMap) -> bool {
     let marked = |name: &str, values: &[&[u8]]| {
         headers.get(name).is_some_and(|value| {
             values
@@ -417,6 +423,10 @@ fn challenged(headers: &HeaderMap) -> bool {
     };
     marked("cf-mitigated", &[b"challenge"])
         || marked("x-amzn-waf-action", &[b"challenge", b"captcha"])
+        || matches!(status, 403 | 405 | 429)
+            && ["x-datadome", "x-dd-b"]
+                .iter()
+                .any(|name| headers.contains_key(*name))
 }
 
 fn back_off_response(pacing: &Pacing, url: &url::Url, status: u16, headers: &HeaderMap) {
@@ -434,6 +444,7 @@ fn status_refusal(status: u16) -> StatusRefusal {
         401 => StatusRefusal::LoginRequired,
         403 | 451 => StatusRefusal::Denied,
         429 | 503 => StatusRefusal::RateLimited,
+        404 | 410 => StatusRefusal::Missing,
         400..=499 => StatusRefusal::Client,
         500..=599 => StatusRefusal::Server,
         _ => StatusRefusal::Unexpected,
@@ -514,23 +525,30 @@ impl ReadSession {
         Ok(next)
     }
 
-    fn client(&self, generation: u64, route: &Route) -> Result<reqwest::Client, ReadRefusal> {
-        if self.direct_only.is_some() && *route != Route::Direct {
+    fn client(
+        &self,
+        generation: u64,
+        admitted: &Route,
+        hop: &Route,
+    ) -> Result<reqwest::Client, ReadRefusal> {
+        if self.direct_only.is_some() && *admitted != Route::Direct {
             return Err(ReadRefusal::ProxyUnsupported);
         }
         let inner = &self.reader.inner;
+        let key = (generation, crate::sign_in::revision());
         let mut slot = self.client.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(current) = slot
             .as_ref()
-            .filter(|current| current.generation == generation)
+            .filter(|current| current.key == key && current.hop == *hop)
         {
             return Ok(current.client.clone());
         }
         *slot = None;
-        let client = build_client(inner, route)?;
+        let client = build_client(inner, hop)?;
         *slot = Some(SessionClient {
             client: client.clone(),
-            generation,
+            key,
+            hop: hop.clone(),
         });
         Ok(client)
     }
@@ -653,7 +671,7 @@ impl ReadSession {
                         ),
                         Err(
                             ReadRefusal::WrongContentType
-                            | ReadRefusal::Status(StatusRefusal::Client),
+                            | ReadRefusal::Status(StatusRefusal::Client | StatusRefusal::Missing),
                         ) => (Vec::new(), true),
                         Err(
                             ReadRefusal::Transport | ReadRefusal::Status(StatusRefusal::Server),
@@ -695,7 +713,9 @@ impl ReadSession {
             | Err(
                 ReadRefusal::WrongContentType
                 | ReadRefusal::Transport
-                | ReadRefusal::Status(StatusRefusal::Client | StatusRefusal::Server),
+                | ReadRefusal::Status(
+                    StatusRefusal::Client | StatusRefusal::Missing | StatusRefusal::Server,
+                ),
             ) => Ok(page),
             Err(error) => Err(error),
         }
@@ -718,7 +738,6 @@ impl ReadSession {
         }
 
         let (generation, route) = admission;
-        let client = self.client(generation, &route)?;
         let ceiling = match request.expect {
             Expect::Raster => limits.max_decoded_bytes.min(MAX_RASTER_BYTES),
             _ => limits.max_decoded_bytes,
@@ -737,6 +756,10 @@ impl ReadSession {
             .map_err(|_| ReadRefusal::Transport)?;
         let queued = started.elapsed();
         let mut visited = vec![current.clone()];
+        let most_redirects = match request.is_rules() {
+            true => MAX_RULES_REDIRECTS,
+            false => MAX_REDIRECTS,
+        };
         let (response, first_byte) = loop {
             if self
                 .budget
@@ -745,6 +768,8 @@ impl ReadSession {
             {
                 return Err(ReadRefusal::TooLarge(SizeLimit::Wire));
             }
+            let hop = inner.routes.hop(&current, &route).await;
+            let client = self.client(generation, &route, &hop)?;
             inner.pacing.admit(&current, false).await?;
             probe.first_byte();
             let outgoing = client
@@ -791,7 +816,7 @@ impl ReadSession {
             }
             back_off_response(&inner.pacing, &current, response.status().as_u16(), headers);
             self.charge(size as u64)?;
-            if challenged(headers) {
+            if challenged(response.status().as_u16(), headers) {
                 return Err(ReadRefusal::Status(StatusRefusal::Challenge));
             }
             match response.status().as_u16() {
@@ -801,7 +826,7 @@ impl ReadSession {
                     if !allows(&next) {
                         return Err(ReadRefusal::RedirectRefused);
                     }
-                    if probe.redirects.fetch_add(1, Ordering::AcqRel) >= MAX_REDIRECTS
+                    if probe.redirects.fetch_add(1, Ordering::AcqRel) >= most_redirects
                         || visited.contains(&next)
                     {
                         return Err(ReadRefusal::TooManyRedirects);

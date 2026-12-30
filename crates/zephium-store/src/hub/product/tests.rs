@@ -6,7 +6,16 @@ use zephium_core::{
     work::environment::WorkEnvironmentSnapshot,
 };
 
+fn before_lists(db: &Connection) {
+    db.execute_batch("ALTER TABLE projects DROP COLUMN ink; PRAGMA user_version=72;")
+        .unwrap();
+    crate::migrations::verify_product(db).unwrap();
+}
 fn before_time(db: &Connection) {
+    before_lists(db);
+    db.execute_batch("ALTER TABLE pages DROP COLUMN local_pdf; PRAGMA user_version=71;")
+        .unwrap();
+    crate::migrations::verify_product(db).unwrap();
     db.execute_batch(
         "DROP TRIGGER end_question; DROP TABLE outside_questions; PRAGMA user_version=70;",
     )
@@ -382,7 +391,7 @@ fn migration_preserves_session_and_desk_and_rolls_back_bad_profile() {
     assert_eq!(
         db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
             .unwrap(),
-        55
+        56
     );
     db.execute("UPDATE work_environments SET body=?1", [good])
         .unwrap();
@@ -979,6 +988,75 @@ fn window_reopens_in_manual_order_with_the_committed_note_and_camera() {
 }
 
 #[test]
+fn what_one_agent_made_goes_over_to_the_one_that_goes_on() {
+    let (_dir, mut store, scope) = setup();
+    let mut edit = |edit: CanvasEdit| {
+        let base = revision(&store.db, scope.profile).unwrap();
+        store
+            .edit(scope, base, day(), 123, edit)
+            .map(|op| op.changes)
+    };
+    let made = |changes: Vec<Change>| {
+        let mut made = changes.into_iter();
+        made.find_map(|change| match change {
+            Change::Card(_, id) => Some(id),
+            _ => None,
+        })
+    };
+    let mut agents = [None; 2];
+    for card in &mut agents {
+        let run = CanvasEdit::Intent(Intent::StartRun {
+            owner: Owner::Agent,
+            title: "Work".into(),
+            cards: vec![],
+        });
+        let Change::Task(run) = edit(run).unwrap()[0] else {
+            panic!()
+        };
+        *card = made(
+            edit(CanvasEdit::Intent(Intent::Open {
+                origin: Origin::Field,
+                content: Open::Reference {
+                    title: "Work".into(),
+                    kind: CardKind::AgentSession(run),
+                },
+            }))
+            .unwrap(),
+        );
+    }
+    let [from, to] = agents.map(Option::unwrap);
+    let note = edit(CanvasEdit::NoteBy(from, "What I found".into())).unwrap();
+    let note = made(note).unwrap();
+    edit(CanvasEdit::GoesOn { from, to }).unwrap();
+    // Only one agent takes over from another.
+    assert!(edit(CanvasEdit::GoesOn { from: to, to: note }).is_err());
+    let card = canvas::card(&store.db, scope.workspace.unwrap(), note);
+    assert_eq!(card.unwrap().unwrap().origin, Origin::Agent(to));
+}
+
+#[test]
+fn a_note_is_as_high_as_its_words_take() {
+    let (_dir, mut store, scope) = setup();
+    let mut high = |text: String| {
+        let base = revision(&store.db, scope.profile).unwrap();
+        let note = CanvasEdit::Note { note: None, text };
+        let op = store.edit(scope, base, day(), 123, note).unwrap();
+        let mut made = op.changes.iter();
+        let id = made.find_map(|change| match change {
+            Change::Card(_, id) => Some(*id),
+            _ => None,
+        });
+        let card = canvas::card(&store.db, scope.workspace.unwrap(), id.unwrap());
+        card.unwrap().unwrap().bounds.height
+    };
+    let name = high("A name".into());
+    let sentence = high(format!("A name\n\n{}", "word ".repeat(20)));
+    assert!(sentence >= name + 4 * 22, "{name} {sentence}");
+    assert_eq!(high("word ".repeat(4000)), 436);
+    assert!(high(format!("A name\n{}", "word\n".repeat(400))) <= 448);
+}
+
+#[test]
 fn card_undo_after_reopen_restores_the_original_placement_as_one_step() {
     let (dir, mut store, scope) = setup();
     let edit = |store: &mut ProductStore, job| {
@@ -1011,6 +1089,15 @@ fn card_undo_after_reopen_restores_the_original_placement_as_one_step() {
         ..original.bounds
     };
     edit(&mut store, CanvasEdit::Place(vec![(id, moved)]));
+    // Growing with its words is no step of its own, and undoing the move
+    // leaves the height the words need.
+    edit(&mut store, CanvasEdit::Grow(id, moved.height + 90));
+    edit(&mut store, CanvasEdit::Grow(id, 10));
+    let moved = Bounds {
+        height: moved.height + 90,
+        ..moved
+    };
+    assert_eq!(read(&store).unwrap().bounds, moved);
     edit(&mut store, CanvasEdit::Remove(vec![id]));
     drop(store);
     let mut store = ProductStore::open(dir.path(), scope.profile, None).unwrap();
@@ -1021,10 +1108,84 @@ fn card_undo_after_reopen_restores_the_original_placement_as_one_step() {
     let restored = read(&store).unwrap();
     assert_eq!(
         (restored.bounds, restored.placed_by),
-        (original.bounds, original.placed_by)
+        (
+            Bounds {
+                height: moved.height,
+                ..original.bounds
+            },
+            original.placed_by
+        )
     );
     edit(&mut store, CanvasEdit::Undo);
     assert!(read(&store).is_none());
+}
+
+#[test]
+fn pages_taken_into_an_empty_workspace_go_back_with_one_undo() {
+    let (_dir, mut store, day_scope) = setup();
+    let page = |store: &mut ProductStore, s: Scope, n: usize, origin: Origin| {
+        let content = Open::Page {
+            url: format!("https://example.org/{n}"),
+            title: format!("Page {n}"),
+        };
+        let op = apply(store, s, day(), Intent::Open { content, origin });
+        op.changes.iter().find_map(|c| match c {
+            Change::Card(_, id) => Some(*id),
+            _ => None,
+        })
+    };
+    let made = |store: &mut ProductStore, name: &str| Scope {
+        workspace: apply(
+            store,
+            day_scope,
+            day(),
+            Intent::CreateWorkspace(name.into()),
+        )
+        .workspace,
+        ..day_scope
+    };
+    let first = page(&mut store, day_scope, 1, Origin::Field).unwrap();
+    let second = page(&mut store, day_scope, 2, Origin::Field).unwrap();
+    let unread = page(&mut store, day_scope, 3, Origin::External).unwrap();
+    let other = made(&mut store, "Other");
+    let third = page(&mut store, other, 4, Origin::Field).unwrap();
+    let here = made(&mut store, "");
+    let cards = |store: &ProductStore, s: Scope| snapshot(store, s, day()).canvas.unwrap().cards;
+    let places = |store: &ProductStore, s: Scope| {
+        let mut all: Vec<_> = cards(store, s).iter().map(|c| (c.id, c.bounds)).collect();
+        all.sort_by_key(|c| c.0);
+        all
+    };
+    let before = (places(&store, day_scope), places(&store, other));
+    let at = |s: Scope| s.workspace.unwrap();
+
+    // One that nobody has looked at yet doesn't come along.
+    let base = revision(&store.db, here.profile).unwrap();
+    let unread = CanvasEdit::TakeIn(vec![(at(day_scope), unread)], String::new());
+    assert!(store.edit(here, base, day(), 300, unread).is_err());
+
+    let all = vec![
+        (at(day_scope), first),
+        (at(day_scope), second),
+        (at(other), third),
+    ];
+    edit(&mut store, here, CanvasEdit::TakeIn(all, "Trip".into()));
+    let lie = cards(&store, here);
+    assert_eq!(lie.len(), 3);
+    // Beside each other, and each can be moved alone.
+    assert!(lie.iter().all(|c| c.bounds.y == lie[0].bounds.y));
+    assert!(lie[1..].iter().all(|c| c.group != lie[0].group));
+    assert_eq!(cards(&store, day_scope).len(), 1);
+    assert!(cards(&store, other).is_empty());
+    let name = |store: &ProductStore| canvas::workspace(&store.db, at(here), None).unwrap().name;
+    assert_eq!(name(&store), "Trip");
+
+    // It goes on living there before it is taken back.
+    apply(&mut store, here, day(), Intent::SetOpen(first, true));
+    edit(&mut store, here, CanvasEdit::Undo);
+    assert!(cards(&store, here).is_empty());
+    assert_eq!(name(&store), "");
+    assert_eq!((places(&store, day_scope), places(&store, other)), before);
 }
 
 #[test]
@@ -1783,6 +1944,24 @@ fn different_searches_change_only_the_content_hint() {
 }
 
 #[test]
+fn a_workspace_says_what_its_first_pages_are_called() {
+    let (_dir, mut store, s) = setup();
+    for n in 1..=6 {
+        let page = Intent::Open {
+            content: Open::Page {
+                url: format!("https://{n}.example/"),
+                title: format!("Page {n}"),
+            },
+            origin: Origin::Field,
+        };
+        apply(&mut store, s, day(), page);
+    }
+    let pages = snapshot(&store, s, day()).canvas.unwrap().workspace.pages;
+    let pages: Vec<_> = pages.iter().map(|page| &**page).collect();
+    assert_eq!(pages, ["Page 1", "Page 2", "Page 3", "Page 4"]);
+}
+
+#[test]
 fn names_are_spelled_as_found_and_leave_the_site_out() {
     let (_dir, mut store, mut s) = setup();
     let hint = |store: &ProductStore, s| {
@@ -1960,10 +2139,7 @@ fn outline_and_name_follow_kept_content_not_geometry_or_agent_pages() {
             result: None,
         },
     );
-    assert_eq!(
-        snapshot(&store, s, day()).canvas.unwrap().outline,
-        [a, b, agent]
-    );
+    assert_eq!(snapshot(&store, s, day()).canvas.unwrap().outline, [a, b]);
     apply(&mut store, s, day(), Intent::Reviewed(run));
     edit(
         &mut store,
@@ -2036,6 +2212,7 @@ fn task_list_cost() {
         title: "Launch".into(),
         notes: String::new(),
         headings: vec![],
+        ink: 4,
     }))
     .unwrap();
     for i in 0..10000 {
@@ -2243,6 +2420,105 @@ fn planner_upgrades_65_and_rolls_back_whole_selections() {
         list(&store, TaskList::Anytime),
         [&[free.id], &order[..]].concat()
     );
+}
+
+#[test]
+fn lists_get_a_colour_each_and_keep_what_is_in_them() {
+    let (dir, mut store, s) = setup();
+    let change = |store: &mut ProductStore, edit| {
+        let base = revision(&store.db, s.profile).unwrap();
+        store
+            .edit(s, base, day(), 201, CanvasEdit::Planner(edit))
+            .unwrap();
+    };
+    let lists = ["Flat", "Garden", "Print"].map(|title| TaskProject {
+        id: ResourceId::generate(),
+        title: title.into(),
+        notes: String::new(),
+        headings: vec!["First".into()],
+        ink: 7,
+    });
+    for list in &lists {
+        change(&mut store, PlannerEdit::Project(list.clone()));
+    }
+    let task = |project, days: Option<i32>, someday| {
+        let mut task = personal(ResourceId::generate());
+        (task.project, task.plan.someday) = (project, someday);
+        task.due = days.and_then(|n| day().add_days(n));
+        task
+    };
+    let garden = Some(lists[1].id);
+    let tasks = vec![
+        task(None, None, false),
+        task(garden, None, false),
+        task(garden, Some(-1), false),
+        task(None, Some(0), false),
+        task(None, Some(3), false),
+        task(None, None, true),
+    ];
+    let loose = tasks[0].id;
+    change(&mut store, PlannerEdit::Add(tasks, None));
+    before_lists(&store.db);
+    drop(store);
+
+    let mut store = ProductStore::open(dir.path(), s.profile, None).unwrap();
+    let kept = planner::projects(&store.db, s.space).unwrap();
+    let told: Vec<_> = kept
+        .iter()
+        .map(|l| (l.title.as_str(), l.headings.len()))
+        .collect();
+    assert_eq!(told, [("Flat", 1), ("Garden", 1), ("Print", 1)]);
+    let inks: std::collections::HashSet<_> = kept.iter().map(|l| l.ink).collect();
+    assert_eq!(inks, [1, 2, 3].into());
+    let mut blue = kept[0].clone();
+    blue.ink = 9;
+    change(&mut store, PlannerEdit::Project(blue.clone()));
+    assert_eq!(planner::projects(&store.db, s.space).unwrap()[0], blue);
+
+    let counts = planner::counts(&store.db, s.space, day()).unwrap();
+    assert_eq!(
+        counts,
+        TaskCounts {
+            inbox: 1,
+            today: 2,
+            upcoming: 1,
+            someday: 1,
+            projects: vec![(lists[1].id, 2)],
+            days: vec![(day(), 1), (day().add_days(3).unwrap(), 1)],
+        }
+    );
+    let inbox = planner::list(&store.db, s, day(), TaskList::Inbox, 0, "").unwrap();
+    assert_eq!(inbox.rows.iter().map(|t| t.id).collect::<Vec<_>>(), [loose]);
+}
+
+#[test]
+fn a_reminder_before_its_time_takes_the_place_of_the_last_one() {
+    use zephium_core::tasks::Reminder::BeforeDue;
+    let (_dir, mut store, s) = setup();
+    let mut task = personal(ResourceId::generate());
+    (task.due, task.due_time) = (Some(day()), Some("09:00".into()));
+    let id = task.id;
+    let mut change = |edit| {
+        let base = revision(&store.db, s.profile).unwrap();
+        store
+            .edit(s, base, day(), 201, CanvasEdit::Planner(edit))
+            .ok()?;
+        let task = planner::detail(&store.db, s.space, id).unwrap();
+        Some(task.plan.reminders)
+    };
+    let remind = |before| PlannerEdit::Change(vec![id], TaskChange::Remind(before));
+    change(PlannerEdit::Add(vec![task], None)).unwrap();
+    change(remind(Some(10))).unwrap();
+    let kept = change(remind(Some(60))).unwrap();
+    assert_eq!(kept, [BeforeDue { minutes: 60 }]);
+    assert!(change(remind(None)).unwrap().is_empty());
+    change(remind(Some(5))).unwrap();
+    let free = change(PlannerEdit::Change(vec![id], TaskChange::Time(None))).unwrap();
+    assert!(
+        free.is_empty(),
+        "without an hour there is nothing to be before"
+    );
+    assert!(change(remind(Some(5))).is_none());
 }
 
 #[test]

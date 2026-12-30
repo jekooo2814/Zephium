@@ -8,7 +8,7 @@ use zephium_host::watching::{Key as WatchKey, WatchAsk};
 use zephium_ui::parts::{ButtonKind, RunState, Tone, Turning};
 use zephium_ui::sign::Sign;
 
-use super::{Panel, PlaceIntent, TaskState};
+use super::{PlaceIntent, TaskState};
 use crate::model::{CardId, ResourceId, SpaceId, WorkspaceId};
 use crate::shell::ask::{self, Question};
 use crate::shell::connect::agent;
@@ -61,7 +61,24 @@ pub(in crate::shell) enum Act {
     Notification(u64, crate::shell::page_notices::Response),
 }
 
+impl Act {
+    /// Whether it leads somewhere else, and is not dealt with on the spot.
+    pub(super) fn goes(&self) -> bool {
+        use crate::shell::page_notices::Response;
+        matches!(
+            self,
+            Self::Open(_)
+                | Self::Page(_)
+                | Self::Task(_)
+                | Self::Space(_)
+                | Self::Finding(_, _, true)
+                | Self::Notification(_, Response::Open)
+        )
+    }
+}
+
 /// One line of the bell.
+#[derive(Clone)]
 pub(in crate::shell) struct Need {
     pub key: SharedString,
     pub sign: Sign,
@@ -71,6 +88,8 @@ pub(in crate::shell) struct Need {
     /// The run it is about.
     pub run: Option<ResourceId>,
     pub asks: SharedString,
+    /// Who asks and where, over a question that stands for itself.
+    pub over: SharedString,
     pub means: SharedString,
     pub facts: Vec<(&'static str, SharedString)>,
     /// When it was and what it belongs to.
@@ -80,8 +99,12 @@ pub(in crate::shell) struct Need {
     /// In reading order; the last is the safe one or the plain next step.
     pub answers: Vec<(SharedString, ButtonKind, Act)>,
     pub waits: bool,
+    /// The site they can say yes to once and for all, by its own name.
+    pub always: Option<SharedString>,
     /// The plan that stands under it.
     pub plan: Option<ResourceId>,
+    /// The run of a connected program whose question stands under it.
+    pub asked: Option<ResourceId>,
     pub opens: Option<Act>,
     pub more: Vec<(Sign, &'static str, Act)>,
     /// Takes it off the list without doing anything else.
@@ -97,17 +120,29 @@ impl Need {
             by: None,
             run: None,
             asks: asks.into(),
+            over: "".into(),
             means: "".into(),
             facts: vec![],
             about: "".into(),
             place: None,
             answers: vec![],
             waits: false,
+            always: None,
             plan: None,
+            asked: None,
             opens: None,
             more: vec![],
             leaves: None,
         }
+    }
+
+    /// What an answer is about, for a card that has no lines of its own for it.
+    pub fn told(&self) -> SharedString {
+        let means = (!self.means.is_empty()).then(|| self.means.to_string());
+        let facts = self.facts.iter();
+        let facts = facts.map(|(name, value)| format!("{name}: {}", value.replace('\n', ", ")));
+        let lines: Vec<String> = means.into_iter().chain(facts).collect();
+        lines.join("\n").into()
     }
 }
 
@@ -236,7 +271,7 @@ impl Shell {
         if let Some(card) = page.next() {
             self.need_act(&Act::Page(card), window, cx);
         } else if self.answers_here(run) {
-            self.bring(Panel::Needs, cx);
+            self.show_bell(cx);
         } else {
             self.place_intent(PlaceIntent::OpenTask(run), window, cx);
         }
@@ -251,58 +286,66 @@ impl Shell {
             .map(|key| key.run)
     }
 
+    /// The step the person's own agent stopped before.
+    pub(in crate::shell) fn stop_need(&self) -> Option<Need> {
+        let stop = self.flow.stop.as_ref()?;
+        let manual = self.connected.workflow.manual;
+        let mut answers = vec![];
+        if !manual {
+            answers.push((
+                stop.kind.allow().into(),
+                ButtonKind::Usual,
+                Act::Flow(FlowIntent::AllowOnce(self.flow_serial())),
+            ));
+        }
+        answers.push((
+            stop.kind.refuse(manual).into(),
+            ButtonKind::Usual,
+            Act::Flow(FlowIntent::DoItMyself(self.flow_serial())),
+        ));
+        answers.insert(
+            0,
+            (
+                "Stop the run".into(),
+                ButtonKind::Bare,
+                Act::Flow(FlowIntent::Stop(self.flow_serial())),
+            ),
+        );
+        let mut facts = stop.facts();
+        if !manual
+            && !self.connected.workflow.waiting
+            && let Some(words) = self.spoken_agreement(stop)
+        {
+            facts.push(("Say", words.into()));
+        }
+        let about = Some(stop.command.clone()).filter(|c| !c.is_empty());
+        Some(Need {
+            place: self.workspace(),
+            tone: stop.kind.tone(),
+            about: about
+                .or_else(|| self.running.as_ref().map(|run| run.view.asked.clone()))
+                .unwrap_or_default(),
+            means: if manual {
+                "Complete this step yourself, then continue.".into()
+            } else {
+                stop.kind.means().into()
+            },
+            facts,
+            always: stop.always.clone(),
+            answers,
+            waits: self.connected.workflow.waiting,
+            ..Need::new(
+                format!("stop-{}", self.flow_serial()),
+                stop.kind.sign(),
+                stop.step.clone(),
+            )
+        })
+    }
+
     /// Everything that waits, the most pressing first: steps that would
     /// change something, pages, agents elsewhere, files, things to remember.
-    pub(super) fn needs(&self) -> Vec<Need> {
-        let mut needs = Vec::new();
-        if let Some(stop) = &self.flow.stop {
-            let manual = self.connected.workflow.manual;
-            let mut answers = vec![];
-            if !manual {
-                answers.push((
-                    stop.kind.allow().into(),
-                    ButtonKind::Usual,
-                    Act::Flow(FlowIntent::AllowOnce),
-                ));
-            }
-            answers.push((
-                stop.kind.refuse(manual).into(),
-                ButtonKind::Usual,
-                Act::Flow(FlowIntent::DoItMyself),
-            ));
-            let mut facts = Vec::new();
-            if !stop.site.is_empty() {
-                facts.push(("On", stop.site.clone()));
-            }
-            if let Some(target) = &stop.target {
-                facts.push((stop.kind.to(), target.clone()));
-            }
-            answers.insert(
-                0,
-                (
-                    "Stop the run".into(),
-                    ButtonKind::Bare,
-                    Act::Flow(FlowIntent::Stop),
-                ),
-            );
-            let about = Some(stop.command.clone()).filter(|c| !c.is_empty());
-            needs.push(Need {
-                place: self.workspace(),
-                tone: stop.kind.tone(),
-                about: about
-                    .or_else(|| self.running.as_ref().map(|run| run.view.asked.clone()))
-                    .unwrap_or_default(),
-                means: if manual {
-                    "Complete this step yourself, then continue.".into()
-                } else {
-                    stop.kind.means().into()
-                },
-                facts,
-                answers,
-                waits: self.connected.workflow.waiting,
-                ..Need::new("stop", stop.kind.sign(), stop.step.clone())
-            });
-        }
+    pub(in crate::shell) fn needs(&self) -> Vec<Need> {
+        let mut needs: Vec<Need> = self.stop_need().into_iter().collect();
         for asking in &self.asking {
             // An offer, or what the person is choosing from just now, is no
             // reason to come back to a page.
@@ -364,6 +407,30 @@ impl Shell {
         for task in &self.places.tasks.tasks {
             let waits = self.store.state.runs.waiting.iter();
             if waits.into_iter().any(|(key, _)| key.run == task.id) {
+                continue;
+            }
+            if let Some(q) = self.asked_by_program(task.id) {
+                // Two rows for a task and its run would ask the same twice.
+                if task.id == q.run && !q.answered {
+                    let given = self.work.given.iter().find(|i| i.run == Some(q.run));
+                    let home = named(
+                        task.workspace.as_ref().map(|(_, name)| name.clone()),
+                        task.space.clone(),
+                    );
+                    needs.push(Need {
+                        place: Some(q.workspace),
+                        tone: Tone::Wait,
+                        by: Some(RunState::Waiting),
+                        run: Some(q.run),
+                        asked: Some(q.run),
+                        over: named(Some(home), Some(self.program_name(q.client))),
+                        // Its words are written in the row itself.
+                        opens: given
+                            .filter(|_| !self.writes_answer(q.id))
+                            .map(|item| Act::Task(item.task)),
+                        ..Need::new(format!("asked-{}", q.id), Sign::Agent, q.words.clone())
+                    });
+                }
                 continue;
             }
             let failed = task.state == TaskState::Failed;

@@ -9,6 +9,7 @@ use zephium_public_fetch::PublicReader;
 pub struct Pictures {
     pub(crate) io: PublicIo,
     pub(crate) robots: media::RobotsBook,
+    films: bool,
 }
 
 pub struct Fetched {
@@ -33,12 +34,29 @@ impl Fetched {
     }
 }
 
+/// The picture an open page names as its own.
+pub fn named_picture(page: &zephium_map_driver::ResultsPage) -> Option<url::Url> {
+    let doc = zephium_map_driver::parse_results_page(page).ok()?;
+    doc.head().image.clone()
+}
+
 impl Pictures {
     pub fn new(reader: &PublicReader) -> Self {
         Self {
             io: PublicIo::new(reader).only(media::admitted),
             robots: Default::default(),
+            films: false,
         }
+    }
+
+    /// Whether the site a film is at may be asked for its still.
+    pub fn with_films(self, films: bool) -> Self {
+        Self { films, ..self }
+    }
+
+    /// Whether a site that nobody has opened yet may be asked at all.
+    pub fn has_films(&self) -> bool {
+        self.films
     }
 
     /// The picture the page at `url` names as its own.

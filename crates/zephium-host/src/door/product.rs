@@ -44,6 +44,9 @@ impl Product {
             watching: Default::default(),
         })
     }
+    pub(crate) fn makes_copies(&self) -> bool {
+        self.writer.makes_copies()
+    }
     pub(crate) fn attend(
         &self,
         window: u64,
@@ -177,6 +180,17 @@ impl Product {
         self.check(scope.profile)?;
         self.writer.conversations(scope).await
     }
+    pub(crate) async fn visits(&self, scope: Scope) -> Result<Vec<outside::Visited>, Error> {
+        self.check(scope.profile)?;
+        self.writer.visits(scope).await
+    }
+    pub(crate) async fn workplace(
+        &self,
+        key: outside::Session,
+    ) -> Result<std::path::PathBuf, Error> {
+        self.check(key.scope.profile)?;
+        self.writer.workplace(key).await
+    }
     pub(crate) async fn entry(
         &self,
         key: outside::Session,
@@ -250,16 +264,22 @@ impl Product {
     pub(crate) async fn picture_wanted(&self, url: String, since: i64) -> Result<bool, Error> {
         self.writer.picture_wanted(url, since).await
     }
+    pub(crate) async fn page_held(&self, url: String) -> Result<bool, Error> {
+        self.writer.page_held(url).await
+    }
     pub(crate) async fn keep_picture(
         &self,
         url: String,
         seen: i64,
         body: Vec<u8>,
-    ) -> Result<(), Error> {
+    ) -> Result<Vec<String>, Error> {
         self.writer.keep_picture(url, seen, body).await
     }
     pub(crate) async fn kept_picture(&self, url: String) -> Result<Option<Vec<u8>>, Error> {
         self.writer.kept_picture(url).await
+    }
+    pub(crate) async fn forget_seen(&self, which: Forgotten) -> Result<(), Error> {
+        self.writer.forget_seen(which).await
     }
     pub(crate) async fn forget_pictures(&self, urls: Vec<String>) -> Result<(), Error> {
         self.writer.forget_pictures(urls).await

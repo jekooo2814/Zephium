@@ -15,15 +15,22 @@ use image::RgbaImage;
 /// An icon and its tuned version; holding the original keeps its address unique.
 type Pair = (Arc<RenderImage>, Arc<RenderImage>);
 
+/// An icon, held for the same reason, and what most of it is coloured.
+type Coloured = (Arc<RenderImage>, Option<gpui::Hsla>);
+
 #[derive(Default)]
 pub struct Icons {
     tuned: RefCell<Cache<(usize, bool), Pair, { 4 << 20 }>>,
+    colours: RefCell<Cache<usize, Coloured, { 2 << 20 }>>,
     /// The marks that come with the app, by site.
     marks: RefCell<std::collections::HashMap<String, Option<Arc<RenderImage>>>>,
+    /// Those of places where people write, in their own colours.
+    posts: RefCell<std::collections::HashMap<&'static str, Arc<RenderImage>>>,
 }
 
 impl Icons {
-    /// The mark that comes with the app for a site, if it has one.
+    /// The mark that comes with the app for a site, or for the one it is a
+    /// part of: a sign-in or a question about cookies has an address of its own.
     pub fn bundled(&self, site: &str) -> Option<Arc<RenderImage>> {
         let mut marks = self.marks.borrow_mut();
         if marks.len() > 512 {
@@ -31,8 +38,53 @@ impl Icons {
         }
         marks
             .entry(site.to_owned())
-            .or_insert_with(|| crate::media::bundled_mark(site).map(Arc::new))
+            .or_insert_with(|| {
+                let whole = std::iter::successors(Some(site), |s| s.split_once('.').map(|s| s.1));
+                let mut named = whole.take_while(|s| s.contains('.'));
+                named.find_map(crate::media::bundled_mark).map(Arc::new)
+            })
             .clone()
+    }
+
+    /// The mark of a place where people write, in the colour it is known by.
+    pub fn own(&self, host: &str) -> Option<Arc<RenderImage>> {
+        use zephium_ui::tokens::Posts;
+        let posts = Posts::marks();
+        let all = [
+            ("discord.com", posts.discord),
+            ("facebook.com", posts.facebook),
+            ("instagram.com", posts.instagram),
+            ("linkedin.com", posts.linkedin),
+            ("reddit.com", posts.reddit),
+            ("telegram.org", posts.telegram),
+        ];
+        let is = |site: &str| {
+            let before = host.strip_suffix(site);
+            before.is_some_and(|before| before.is_empty() || before.ends_with('.'))
+        };
+        let icon = self.bundled(host.strip_prefix("www.").unwrap_or(host))?;
+        let Some((site, ink)) = all.into_iter().find(|(site, _)| is(site)) else {
+            return Some(icon);
+        };
+        let mut posts = self.posts.borrow_mut();
+        if !posts.contains_key(site) {
+            let inked = Arc::new(crate::media::render(in_ink(&pixels(&icon)?, ink)));
+            posts.insert(site, inked);
+        }
+        posts.get(site).cloned()
+    }
+
+    /// What a site is coloured, if its icon has a colour at all.
+    pub fn colour(&self, icon: &Arc<RenderImage>) -> Option<gpui::Hsla> {
+        let key = Arc::as_ptr(icon) as usize;
+        if let Some((_, colour)) = self.colours.borrow().get(&key) {
+            return *colour;
+        }
+        let colour = pixels(icon).as_ref().and_then(main_colour);
+        let size = bytes(icon);
+        let kept = (icon.clone(), colour);
+        self.colours.borrow_mut().insert(key, kept, size, drop);
+        colour
     }
 
     /// The icon as it should be drawn on this appearance's tiles.
@@ -95,6 +147,30 @@ fn read(img: &RgbaImage) -> Read {
     }
 }
 
+/// The colour most of an icon has. Black, white and greys are none.
+fn main_colour(img: &RgbaImage) -> Option<gpui::Hsla> {
+    const HUES: usize = 12;
+    let mut hues = [(0f32, [0f32; 3]); HUES];
+    let mut seen = 0f32;
+    for p in img.pixels() {
+        let a = f32::from(p[3]) / 255.;
+        let [r, g, b] = [p[0], p[1], p[2]].map(|c| f32::from(c) / 255.);
+        let own = gpui::Hsla::from(gpui::Rgba { r, g, b, a: 1. });
+        let strong = a * own.s * (1. - (2. * own.l - 1.).abs());
+        seen += a;
+        let (weight, sum) = &mut hues[(own.h * HUES as f32) as usize % HUES];
+        *weight += strong;
+        for (sum, c) in sum.iter_mut().zip([r, g, b]) {
+            *sum += c * strong;
+        }
+    }
+    let (weight, sum) = hues.into_iter().max_by(|a, b| a.0.total_cmp(&b.0))?;
+    (weight > seen * 0.05).then(|| {
+        let [r, g, b] = sum.map(|c| c / weight);
+        gpui::Hsla::from(gpui::Rgba { r, g, b, a: 1. })
+    })
+}
+
 /// A version of `icon` that reads on the tile, if the original does not.
 pub fn adapt(icon: &RenderImage, dark: bool) -> Option<RenderImage> {
     let img = pixels(icon)?;
@@ -121,6 +197,19 @@ pub fn adapt(icon: &RenderImage, dark: bool) -> Option<RenderImage> {
         )
     };
     Some(crate::media::render(out))
+}
+
+/// A mark of one tone, in another. Its light parts stay light.
+fn in_ink(img: &RgbaImage, ink: gpui::Hsla) -> RgbaImage {
+    let ink = gpui::Rgba::from(ink);
+    let mut out = img.clone();
+    for p in out.pixels_mut() {
+        let light = f32::from(p[0].max(p[1]).max(p[2])) / 255.;
+        for (c, own) in p.0.iter_mut().zip([ink.r, ink.g, ink.b]) {
+            *c = ((own + (1. - own) * light) * 255.) as u8;
+        }
+    }
+    out
 }
 
 /// A mark with little colour, in the opposite tone.
@@ -180,6 +269,18 @@ fn rim(img: &RgbaImage, color: [u8; 4]) -> RgbaImage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_site_has_the_colour_most_of_its_icon_has_and_greys_have_none() {
+        let half = |a: [u8; 4], b: [u8; 4]| {
+            RgbaImage::from_fn(32, 32, |x, _| image::Rgba(if x < 22 { a } else { b }))
+        };
+        let red = main_colour(&half([220, 30, 30, 255], [255, 255, 255, 255]));
+        assert!(red.is_some_and(|c| c.h < 0.05 || c.h > 0.95));
+        let blue = main_colour(&half([20, 90, 230, 255], [240, 200, 20, 255]));
+        assert!(blue.is_some_and(|c| (0.55..0.7).contains(&c.h)));
+        assert!(main_colour(&half([20, 20, 20, 255], [240, 240, 240, 255])).is_none());
+    }
 
     #[test]
     fn a_black_mark_turns_light_on_dark_and_a_coloured_one_is_left_alone() {

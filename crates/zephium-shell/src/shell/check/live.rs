@@ -52,7 +52,14 @@ impl<H: Capture> Check<'_, H> {
         self.pause(700).await;
         self.picture(&format!("live-{n:02}-a-field"), None).await?;
         let start = Instant::now();
-        self.submit(words, |p| matches!(p, Pick::Search { .. }))?;
+        // A site that is known stands first and would open; this goes on down
+        // to the search.
+        self.update(|s, w, cx| {
+            let mut rows = s.field.rows.iter();
+            let search = rows.position(|r| matches!(r.pick, Pick::Search { .. }));
+            s.field.highlight = search.unwrap_or_default();
+            s.accept_field(w, cx);
+        })?;
         self.came_of(n, start).await
     }
 
@@ -118,6 +125,48 @@ impl<H: Capture> Check<'_, H> {
         self.picture(&format!("live-{n:02}-k-noted"), None).await
     }
 
+    /// Has the steps shown that the search offers, reads two of them with
+    /// nothing else on the canvas, and goes back to the pages.
+    async fn how(&mut self, n: usize) -> Result<()> {
+        let start = Instant::now();
+        self.update(|s, _, cx| s.search.update(cx, |l, cx| l.ask_steps(cx)))?;
+        let read = self.until(30, |s, cx| s.search.read(cx).has_steps()).await;
+        println!("STEPS_MS {n} {}", start.elapsed().as_millis());
+        record(&format!("live steps {n}"), read);
+        self.until(12, |s, cx| !s.search.read(cx).awaits_steps())
+            .await;
+        let shown = start.elapsed().as_millis();
+        let (there, all) = self.update(|s, _, cx| s.search.read(cx).steps_pictured())?;
+        println!("STEPS_PICTURES {n} {there} of {all} by {shown}");
+        self.pause(1500).await;
+        self.picture(&format!("live-{n:02}-l-steps"), None).await?;
+        if !read {
+            return Ok(());
+        }
+        record(&format!("live pictures of steps {n}"), there == all);
+        self.update(|s, _, cx| s.search.update(cx, |l, cx| l.look_alone(None, cx)))?;
+        self.pause(700).await;
+        self.key("space")?;
+        self.pause(700).await;
+        self.picture(&format!("live-{n:02}-m-one"), None).await?;
+        let alone = self.update(|s, _, cx| {
+            let at = s.search.read(cx).alone_at();
+            at == Some(1) && s.is_lit() && !s.has_tools(cx)
+        })?;
+        record(&format!("live step {n} alone, with the screen on"), alone);
+        self.key("escape")?;
+        self.pause(300).await;
+        let all = self.update(|s, _, cx| {
+            let layer = s.search.read(cx);
+            layer.has_steps() && !layer.is_alone() && !s.is_lit()
+        })?;
+        self.key("escape")?;
+        self.pause(700).await;
+        let left = self.update(|s, _, cx| !s.search.read(cx).has_steps())?;
+        record(&format!("live steps {n} left again"), all && left);
+        self.picture(&format!("live-{n:02}-n-pages"), None).await
+    }
+
     async fn came_of(&mut self, n: usize, start: Instant) -> Result<Met> {
         while start.elapsed() < Duration::from_secs(20) {
             if let Some(first) = self.update(|s, _, cx| s.search.read(cx).first_results)? {
@@ -155,6 +204,16 @@ impl<H: Capture> Check<'_, H> {
                 Some((words, other)) => (words, Some(other)),
                 None => (words, None),
             };
+            // "one > images" has all of them shown, and one of them opened.
+            let (words, wall) = match words.split_once(" > ") {
+                Some((words, wall)) => (words, Some(wall)),
+                None => (words, None),
+            };
+            // "-words" are such that nobody wrote.
+            let (words, meant) = match words.strip_prefix('-') {
+                Some(words) => (words, Met::Nothing),
+                None => (words, Met::Results),
+            };
             let mut came = self.look_up(n, words).await?;
             // It asks about cookies on a page of its own or over the results,
             // and only once.
@@ -162,15 +221,23 @@ impl<H: Capture> Check<'_, H> {
                 self.pause(1500).await;
                 self.picture(&format!("live-{n:02}-b-asked"), None).await?;
                 ensure!(reject_all(), "the engine's page is not there");
-                self.pause(6000).await;
-                self.picture(&format!("live-{n:02}-c-page"), None).await?;
                 // The search goes on by itself.
-                self.back().await?;
-                came = self.came_of(n, Instant::now()).await?;
+                let start = Instant::now();
+                let on = self.until(20, |s, _| s.place == Place::Canvas).await;
+                println!(
+                    "SEARCH_MS {n} after the answer {}",
+                    start.elapsed().as_millis()
+                );
+                record("live search goes on after the answer", on);
+                came = self.came_of(n, start).await?;
             }
             println!("SEEN search {n} {came:?}");
-            record(&format!("live search {n}"), came == Met::Results);
+            record(&format!("live search {n}"), came == meant);
             self.pause(1200).await;
+            // What the pages that stand large share comes after their words.
+            self.until(8, |s, cx| !s.search.read(cx).reading()).await;
+            let shared = self.update(|s, _, cx| s.search.read(cx).shared_pictures())?;
+            println!("SEEN search {n} shared pictures {shared}");
             self.picture(&format!("live-{n:02}-d-found"), None).await?;
             match came {
                 Met::Results => {}
@@ -183,6 +250,10 @@ impl<H: Capture> Check<'_, H> {
                     }
                     continue;
                 }
+            }
+            if let Some(wall) = wall {
+                self.wall(n, wall).await?;
+                continue;
             }
             // What does not fit in the window stands further down.
             let further = self.update(|s, _, cx| {
@@ -202,6 +273,9 @@ impl<H: Capture> Check<'_, H> {
                 self.picture(&format!("live-{n:02}-e-further"), None)
                     .await?;
             }
+            if self.update(|s, _, cx| s.search.read(cx).offers_steps())? {
+                self.how(n).await?;
+            }
             let pages = self.update(|s, _, cx| s.search.read(cx).spoken_pages())?;
             if let Some(other) = other {
                 self.pause(PACE).await;
@@ -213,6 +287,68 @@ impl<H: Capture> Check<'_, H> {
             }
         }
         Ok(())
+    }
+
+    /// Shows all pictures or videos of what was found, opens the page of one
+    /// with the keyboard, and goes back one step at a time.
+    async fn wall(&mut self, n: usize, wall: &str) -> Result<()> {
+        use zephium_search::form::Grow;
+        let of = match wall {
+            "videos" => Grow::Videos,
+            _ => Grow::Images,
+        };
+        let map = self.update(|s, _, cx| s.search.read(cx).focus())?;
+        self.cx.update(|w, cx| map.focus(w, cx))?;
+        let start = Instant::now();
+        let first = self.update(|s, _, cx| {
+            s.search.update(cx, |l, cx| l.grow(of, cx));
+            s.search.read(cx).wall_state().map(|(_, count)| count)
+        })?;
+        self.pause(450).await;
+        self.picture(&format!("live-{n:02}-o-{wall}-first"), None)
+            .await?;
+        self.until(20, |s, cx| s.search.read(cx).wall_came().is_some())
+            .await;
+        let came = self.update(|s, _, cx| s.search.read(cx).wall_came())?;
+        println!("WALL_MS {n} {}", start.elapsed().as_millis());
+        self.pause(2500).await;
+        let all = self.update(|s, _, cx| s.search.read(cx).wall_state())?;
+        let all = all.map(|(_, count)| count);
+        println!("SEEN search {n} {wall} {first:?} and then {all:?}, {came:?}");
+        record(&format!("live {wall} of search {n}"), came == Some(true));
+        self.picture(&format!("live-{n:02}-p-{wall}"), None).await?;
+        self.key("down")?;
+        self.key("down")?;
+        if of == Grow::Images {
+            self.key("enter")?;
+            self.pause(2500).await;
+            self.picture(&format!("live-{n:02}-q-{wall}-large"), None)
+                .await?;
+        }
+        self.key("enter")?;
+        let opened = self
+            .until(20, |s, cx| {
+                let seated = s.search.read(cx).seated();
+                seated.is_some_and(|(id, _)| s.pages.borrow().presented(id))
+            })
+            .await;
+        record(&format!("live page of the {wall} {n}"), opened);
+        self.pause(3000).await;
+        self.picture(&format!("live-{n:02}-r-{wall}-page"), None)
+            .await?;
+        self.update(|s, w, cx| s.command(Command::Close, w, cx))?;
+        self.pause(1200).await;
+        let back = self.update(|s, _, cx| s.search.read(cx).is_spread())?;
+        self.picture(&format!("live-{n:02}-s-{wall}-back"), None)
+            .await?;
+        for _ in 0..2 {
+            self.update(|s, w, cx| s.command(Command::Escape, w, cx))?;
+            self.pause(900).await;
+        }
+        let gone = self.update(|s, _, cx| s.search.read(cx).wall_state().is_none())?;
+        record(&format!("live {wall} {n} left again"), back && gone);
+        self.picture(&format!("live-{n:02}-t-{wall}-closed"), None)
+            .await
     }
 
     /// Opens the first page of the list beside it, as a word to it does.
@@ -232,7 +368,12 @@ impl<H: Capture> Check<'_, H> {
             .await;
         record("live page beside", opened);
         self.pause(3000).await;
-        self.picture(&format!("live-{n:02}-f-beside"), None).await
+        self.picture(&format!("live-{n:02}-f-beside"), None).await?;
+        // Without room beside the list it stands whole.
+        if self.update(|s, _, _| s.place != Place::Canvas)? {
+            self.back().await?;
+        }
+        Ok(())
     }
 }
 

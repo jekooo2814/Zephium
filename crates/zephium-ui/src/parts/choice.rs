@@ -4,13 +4,13 @@ use std::rc::Rc;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     canvas, div, fill, App, Bounds, ContentMask, ElementId, Hsla, InteractiveElement, IntoElement,
-    ParentElement, Pixels, RenderOnce, Role, SharedString, StatefulInteractiveElement, Styled,
-    TextAlign, TextRun, Toggled, Window,
+    ParentElement, Pixels, Point, RenderOnce, Role, SharedString, StatefulInteractiveElement,
+    Styled, TextAlign, TextRun, Toggled, Window,
 };
 
 use super::button::ground;
 use super::slide::{paint_slab, slide, Piece};
-use super::{held, Changed, Handler, Held, Pointer, Touch, Typed, Warm};
+use super::{flyout, held, Changed, Handler, Held, OpensAt, Pointer, Touch, Typed, Warm};
 use crate::material::{focus_ring, Edge, Lit};
 use crate::sign::{Glyph, Sign};
 use crate::tokens::{line, opacity, radius, size, space, text, ActiveLook, Depth, Near};
@@ -125,6 +125,9 @@ pub struct Segmented {
     chosen: usize,
     /// The option the gallery draws the pointer on.
     over: Option<usize>,
+    /// It lies on a piece that holds nothing else like it, so it needs no
+    /// track.
+    bare: bool,
     held: Held,
     change: Option<Changed<usize>>,
 }
@@ -144,12 +147,18 @@ impl Segmented {
             segments,
             chosen,
             over: None,
+            bare: false,
             held: Held::default(),
             change: None,
         }
     }
     pub fn over(mut self, option: usize) -> Self {
         self.over = Some(option);
+        self
+    }
+    /// Without the track.
+    pub fn bare(mut self) -> Self {
+        self.bare = true;
         self
     }
     pub fn on_change(mut self, change: impl Fn(usize, &mut Window, &mut App) + 'static) -> Self {
@@ -172,6 +181,7 @@ impl RenderOnce for Segmented {
         let count = self.segments.len();
         let held_pointer = self.held.pointer;
         let disabled = self.held.disabled;
+        let bare = self.bare;
         // Words not chosen, in the ink the pointer leaves them in.
         let inks: Rc<Vec<Cell<Hsla>>> = Rc::new(
             self.segments
@@ -186,7 +196,9 @@ impl RenderOnce for Segmented {
         let groove = canvas(
             |_, _, _| (),
             move |bounds, _, window, cx| {
-                window.paint_quad(fill(bounds, look.fill.quiet).corner_radii(corner));
+                if !bare {
+                    window.paint_quad(fill(bounds, look.fill.quiet).corner_radii(corner));
+                }
                 let Some(place) = seen.get(chosen).map(Cell::get) else {
                     return;
                 };
@@ -196,10 +208,15 @@ impl RenderOnce for Segmented {
                     bounds.origin + gpui::point(at.left(), inset),
                     gpui::size(at.width(), bounds.size.height - inset * 2.),
                 );
+                let tones = if bare {
+                    [look.fill.slab_bare, look.fill.slab_bare_hover]
+                } else {
+                    [look.fill.slab, look.fill.slab_hover]
+                };
                 paint_slab(
                     &Piece {
-                        shade: if disabled {
-                            // It would show through the faded piece.
+                        shade: if disabled || tones[0].a < 1. {
+                            // It would show through the piece.
                             Bounds::default()
                         } else {
                             bounds
@@ -213,7 +230,7 @@ impl RenderOnce for Segmented {
                             },
                             Warm::from,
                         ),
-                        tones: [look.fill.slab, look.fill.slab_hover],
+                        tones,
                         lean: at.lean(),
                     },
                     &look,
@@ -490,6 +507,7 @@ pub struct Chip {
     removable: bool,
     held: Held,
     press: Option<Handler>,
+    open: Option<OpensAt>,
 }
 
 held!(Chip);
@@ -507,7 +525,16 @@ impl Chip {
             removable: false,
             held: Held::default(),
             press: None,
+            open: None,
         }
+    }
+    /// What it opens at a point, on the way down, in place of a press.
+    pub fn on_open(
+        mut self,
+        open: impl Fn(Point<Pixels>, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.open = Some(Rc::new(open));
+        self
     }
     pub fn sign(mut self, sign: Sign) -> Self {
         self.sign = Some(sign);
@@ -557,6 +584,10 @@ impl RenderOnce for Chip {
         let words = if self.on { ink.primary } else { ink.secondary };
         let words = warm.tone(words, ink.primary, ink.primary);
         let round = size::control_s() / 2.;
+        let from = self
+            .open
+            .as_ref()
+            .map(|_| flyout::opener(&self.id, window, cx));
         let lead = self.sign.is_some() || self.picture.is_some();
         let el = div()
             .id(self.id)
@@ -601,7 +632,10 @@ impl RenderOnce for Chip {
             .when(touch.shows_focus(window), |el| {
                 el.child(focus_ring(round, &look))
             });
-        touch.wire(el, self.press)
+        match (self.open, from) {
+            (Some(open), Some((spot, records))) => touch.opens(el.child(records), spot, open),
+            _ => touch.wire(el, self.press),
+        }
     }
 }
 

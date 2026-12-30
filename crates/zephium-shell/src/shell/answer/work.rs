@@ -40,7 +40,6 @@ impl AnswerLayer {
         Some(State {
             state,
             now: says,
-            kept: q.kept.clone(),
             scale: sight.scale,
         })
     }
@@ -55,11 +54,6 @@ impl AnswerLayer {
     ) -> Vec<AnyElement> {
         let (s, look) = (sight.scale, sight.look);
         let mut out = Vec::new();
-        if doc.is_none()
-            && let Some(step) = self.step_now()
-        {
-            out.push(words(step, text::body(), 1, look.ink.secondary, s).into_any_element());
-        }
         let mut seen = HashSet::new();
         let mut rows: Vec<_> = q
             .hits
@@ -78,6 +72,9 @@ impl AnswerLayer {
                 }
                 extra.push(Hit {
                     url: url.into(),
+                    card: None,
+                    thread: 0,
+                    says: SharedString::default(),
                     title: source.title.clone(),
                     site: source.site.clone(),
                     icon: source.icon.clone(),
@@ -103,7 +100,6 @@ impl AnswerLayer {
             let came = self.landed.get(&page.url).map_or(1., |at| eased(*at));
             let icon = site_mark(
                 self.tuned(&page.icon, &look),
-                &page.site,
                 size::icon_s().into(),
                 &look,
                 s,
@@ -243,16 +239,21 @@ impl AnswerLayer {
     pub(super) fn note_landed(&mut self, q: &QuestionCard, still: bool) {
         let now = Instant::now();
         let at = if still {
-            now - zephium_ui::tokens::motion::open()
+            now - zephium_ui::tokens::motion::pen()
         } else {
             now
         };
+        self.reads.note(q);
         let hits = q.hits.iter().filter(|h| h.fate == Fate::Read);
         for (i, hit) in hits.enumerate() {
             // Opened together, they keep the order they were found in.
             self.landed
                 .entry(hit.url.clone())
                 .or_insert(at + Duration::from_nanos(i as u64));
+            // What is taken from it comes a moment after it was read.
+            if !hit.found.is_empty() {
+                self.landed.entry(hit.found.to_string()).or_insert(at);
+            }
         }
     }
 }
