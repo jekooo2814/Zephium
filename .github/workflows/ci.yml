@@ -125,10 +125,10 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - run: pnpm audit --audit-level high
-      - name: Windows semantic input guards
-        run: node scripts/test-semantic-cdp-action.mjs
       - name: Media association and navigation status
         run: node scripts/test-record-media-association.mjs
+      - name: Windows semantic input guards
+        run: node scripts/test-semantic-cdp-action.mjs
 
   # Zephium ships on macOS and Windows only, so Linux builds no app code; it
   # runs the platform-neutral policy gates.
