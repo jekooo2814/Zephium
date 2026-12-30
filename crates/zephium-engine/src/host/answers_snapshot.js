@@ -521,7 +521,10 @@ function answerSnapshot(find, listed, sized, thumb, siteMark) {
   list(search, 'g-video-result a[href],g-video a[href],a.X5OiLe[href],.vt6azd a.zReHs[href]', 8, (a) => {
     const card = within(a, ".vt6azd");
     const url = prop(a, "href");
-    if (card && href(card, "a.rIRoqf[href]") !== url) return;
+    if (card) {
+      const play = href(card, "a.rIRoqf[href]") || prop(oneVisible(card, "a.rIRoqf[href]"), "href");
+      if (!play || play !== url) return;
+    }
     add({
       kind: "video", title: read(a, "h3,[role=heading],.cHaqb", 512),
       url, picture: photo(select(a, "img")), publisher: read(a, ".VuuXrf,cite,[itemprop=author]"),
