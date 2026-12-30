@@ -542,7 +542,8 @@ function answerSnapshot(find, listed, sized, thumb, siteMark) {
   const seen = list(find("#rcnt,#main,main"),
     '[data-attrid^="VisualDigest"][data-docid][data-lpage],button[data-clid="local-photo-browser"]:has(img),[data-attrid=image][data-docid]:has(img)', 24, (tile) => {
       if (apply(test, /\d:\d\d/, [parts(tile, 160)])) return;
-      const image = select(tile, "img");
+      const first = select(tile, "img");
+      const image = visible(first) ? first : oneVisible(tile, "img");
       const known = sized(prop(tile, "data-docid", 32)) || {};
       const url = known.url || photo(image);
       if (url) return {
