@@ -366,7 +366,7 @@ function answerSnapshot(find, listed, sized, thumb, siteMark) {
   // Those are filled in only once somebody sees them. The airlines' own pages
   // stand under them from the start.
   const sold = flights.length ? flights : list(search, 'a[href^="https://www.google.com/travel/clk/"]:has(.ZhosBf):has(.oYQBg)', 6, (one) => {
-    const rows = apply(many, one, [".oYQBg"]);
+    const rows = apply(many, one, [".oYQBg:not(:empty)"]);
     const details = noPrototype([], null);
     for (let i = 0; i < 8 && details.length < 2; i++) {
       const row = apply(item, rows, [i]);
