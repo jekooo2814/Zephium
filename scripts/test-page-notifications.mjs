@@ -34,6 +34,18 @@ assert.deepEqual(sent, [["ask"]]);
 env.__zephiumNoticeResult(0,"granted");
 assert.equal(await grant,"granted");
 
+// A synchronous listener can call close again while the relay is sending.
+{
+    const {env, sent} = documentWith(true);
+    env.__zephiumNoticeResult(0, "granted");
+    const notice = new env.Notification("First");
+    await Promise.resolve();
+    env.document.addEventListener("__zephiumNotice", () => notice.close(), {once: true});
+    notice.close();
+    await Promise.resolve();
+    assert.deepEqual(sent, [["show", 1, "First", ""], ["close", 1]]);
+}
+
 // Replacing the active notification is internal, even for a subclass.
 {
     const {env, sent} = documentWith(true);

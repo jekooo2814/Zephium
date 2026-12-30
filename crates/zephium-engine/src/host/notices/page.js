@@ -71,8 +71,8 @@
     }
     function closeNotice(object) {
         if (object !== current) return;
-        if (next === posted) send("close", next);
         finish(object);
+        if (next === posted) send("close", next);
     }
     function decide(value) {
         permission = value;
