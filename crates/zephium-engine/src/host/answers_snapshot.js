@@ -564,7 +564,8 @@ function answerSnapshot(find, listed, sized, thumb, siteMark) {
   }
   if (seen.length) add({ kind: "pictures", all: seen });
   list(search, ".related-question-pair[data-q]", 8, (el) => {
-    add({ kind: "question", question: prop(el, "data-q", 512) });
+    const question = prop(el, "data-q", 512);
+    if (question) add({ kind: "question", question });
   });
   if (!rows.length) return "";
   const json = jsonText(rows);
