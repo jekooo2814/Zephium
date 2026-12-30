@@ -186,7 +186,7 @@ function answerSnapshot(find, listed, sized, thumb, siteMark) {
   const result = find("#cwos");
   if (visible(result)) {
     const calculator = within(result, "#wtw,.tyYmIf,.vk_c,.xpdopen,#rso");
-    add({ kind: "sum", expression: read(calculator, ".vUGUtc,.XH1CIc", 256), result: field(result, 128) });
+    add({ kind: "sum", expression: field(oneVisible(calculator, ".vUGUtc,.XH1CIc"), 256), result: field(result, 128) });
   }
   const exchange = find("#search .DFlfde.SwHCTb");
   const currency = find("#knowledge-currency__updatable-data-column,[data-attrid=currency_converter]") || (exchange && within(exchange, ".card-section"));
