@@ -193,6 +193,9 @@ class Journey:
             end = re.fullmatch(r"MEASURE end ([a-z_]{1,32})((?: [0-9]{1,15}){6})", line)
             sample = re.fullmatch(r"MEASURE memory ([a-z_]{1,32}) ([0-9]{1,3})"
                                   r"( [0-9]{1,15}(?:(?: [0-9]{1,15}){4})?)", line)
+            if not sample and (line == "MEASURE memory" or line.startswith("MEASURE memory ")):
+                self.invalid = True
+                return
             if sample:
                 label = sample[1]
                 if not self.scene or label in self.allocations or (label != self.scene and self.scene != "profiles"):

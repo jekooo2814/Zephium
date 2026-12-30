@@ -59,6 +59,18 @@ print("shutdown reason", file=sys.stderr)
 
 
 class SceneMemory(unittest.TestCase):
+    def test_incomplete_memory_sample_invalidates_a_completed_journey(self):
+        module = runpy.run_path(str(Path(__file__).with_name("perf-report.py")))
+        for counts, valid in (("1 4096", True), ("1 4096 8 16 0 0", True),
+                              ("1", False), ("1 4096 8 16", False)):
+            shell = module["Journey"]()
+            with self.subTest(counts=counts), patch.dict(shell.__call__.__globals__, usage=lambda mib: (mib, 0)):
+                shell(100, "MEASURE scene look")
+                shell(120, f"MEASURE memory look {counts}")
+                shell(110, "MEASURE end look 0 0 0 0 0 0")
+                shell(105, "PASS journey complete")
+                self.assertEqual(shell.valid(False), valid)
+
     def test_two_front_cards_in_different_windows_do_not_mask_the_peak(self):
         module = runpy.run_path(str(Path(__file__).with_name("perf-report.py")))
         shell = module["Journey"]()
