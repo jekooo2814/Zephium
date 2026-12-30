@@ -367,9 +367,15 @@ function answerSnapshot(find, listed, sized, thumb, siteMark) {
   // stand under them from the start.
   const sold = flights.length ? flights : list(search, 'a[href^="https://www.google.com/travel/clk/"]:has(.ZhosBf):has(.oYQBg)', 6, (one) => {
     const rows = apply(many, one, [".oYQBg"]);
+    const details = noPrototype([], null);
+    for (let i = 0; i < 8 && details.length < 2; i++) {
+      const row = apply(item, rows, [i]);
+      if (!row) break;
+      if (visible(row)) details[details.length] = row;
+    }
     return {
       url: prop(one, "href"), airline: read(one, ".ZhosBf", 96), price: read(one, ".YK0p7d", 48),
-      line: field(apply(item, rows, [0])), site: field(apply(item, rows, [1]), 96),
+      line: field(details[0]), site: field(details[1], 96),
       logo: listed(attribute(select(one, "img"), "id")) || siteMark(select(one, "img")) || undefined,
     };
   });
