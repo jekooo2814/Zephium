@@ -563,9 +563,14 @@ function answerSnapshot(find, listed, sized, thumb, siteMark) {
     }, null);
   }
   if (seen.length) add({ kind: "pictures", all: seen });
-  list(search, ".related-question-pair[data-q]", 8, (el) => {
+  // Empty placeholders can precede the questions. Bound both the scan and the answers.
+  let questions = 0;
+  list(search, ".related-question-pair[data-q]", 16, (el) => {
     const question = prop(el, "data-q", 512);
-    if (question) add({ kind: "question", question });
+    if (questions < 8 && question && apply(test, /\S/, [question])) {
+      add({ kind: "question", question });
+      questions++;
+    }
   });
   if (!rows.length) return "";
   const json = jsonText(rows);
