@@ -250,10 +250,11 @@ function answerSnapshot(find, listed, sized, thumb, siteMark) {
     const columns = noPrototype([], null);
     const rows = list(table, "tr[aria-label]", 20, (row) => {
       const name = prop(row, "aria-label", 96);
+      if (!name) return;
       const cells = apply(many, row, ["td"]);
       for (let j = 0; at < 0 && j < 4; j++)
         if (field(apply(item, cells, [j]), 96) === name) at = j;
-      if (!name || at < 0 || field(apply(item, cells, [at]), 96) !== name) return;
+      if (at < 0 || field(apply(item, cells, [at]), 96) !== name) return;
       const values = noPrototype([], null);
       for (let j = at + 1; j < 24 && j < at + 17; j++) {
         if (!apply(item, heads, [j])) break;
