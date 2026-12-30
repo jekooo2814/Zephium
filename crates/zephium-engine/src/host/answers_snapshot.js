@@ -186,7 +186,15 @@ function answerSnapshot(find, listed, sized, thumb, siteMark) {
   const result = find("#cwos");
   if (visible(result)) {
     const calculator = within(result, "#wtw,.tyYmIf,.vk_c,.xpdopen,#rso");
-    add({ kind: "sum", expression: field(oneVisible(calculator, ".vUGUtc,.XH1CIc"), 256), result: field(result, 128) });
+    // Both selectors can describe the same expression, one inside the other.
+    const expressions = calculator && apply(many, calculator, [".vUGUtc,.XH1CIc"]);
+    let expression;
+    for (let i = 0; expressions && i < 8 && !expression; i++) {
+      const node = apply(item, expressions, [i]);
+      if (!node) break;
+      expression = field(node, 256);
+    }
+    add({ kind: "sum", expression, result: field(result, 128) });
   }
   const exchange = find("#search .DFlfde.SwHCTb");
   const currency = find("#knowledge-currency__updatable-data-column,[data-attrid=currency_converter]") || (exchange && within(exchange, ".card-section"));
