@@ -20,6 +20,8 @@ if os.getenv("ZEPHIUM_MEASURE_PAIR") == "warm":
 print("MEASURE ready", flush=True)
 for line in sys.stdin:
     if line.strip() == "quit":
+        if sys.argv[3].startswith("shutdown "):
+            print("MEASURE", sys.argv[3].removeprefix("shutdown "), flush=True)
         if sys.argv[3] != "silent":
             print("MEASURE failed" if sys.argv[3] == "late" else "MEASURE clean", flush=True)
         sys.exit(int(sys.argv[1]))
@@ -31,7 +33,7 @@ for line in sys.stdin:
             sample = "" if line.strip() == "pan" else sample[:-2]
         print("MEASURE", line.strip(), sample, flush=True)
         continue
-    if line.strip() == "pair" and sys.argv[3]:
+    if line.strip() == "pair" and sys.argv[3] and not sys.argv[3].startswith("shutdown "):
         print("MEASURE", sys.argv[3], flush=True)
     print("MEASURE pair " + sys.argv[2] if line.strip() == "pair" else "MEASURE " + line.strip(), flush=True)
 """
@@ -65,7 +67,7 @@ for line in sys.stdin:
             self.exercise(7)
 
     def test_zero_exit_requires_a_clean_shutdown(self):
-        for marker in ("silent", "late"):
+        for marker in ("silent", "late", "shutdown unknown", "shutdown slow page"):
             with self.subTest(marker=marker), self.assertRaisesRegex(RuntimeError, "shutdown"):
                 self.exercise(0, marker=marker)
 

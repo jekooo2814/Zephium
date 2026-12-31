@@ -7,6 +7,8 @@ import runpy
 memory = runpy.run_path(str(Path(__file__).with_name("check-app.py")))["memory"]
 from measure_support import H, temporary_profile
 
+FAILURES = ("MEASURE failed", "MEASURE unknown", "MEASURE slow page")
+
 srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H); threading.Thread(target=srv.serve_forever, daemon=True).start()
 with temporary_profile("zephium-frames-") as folder, (folder / "err").open("wb") as err:
     tmp = str(folder)
@@ -19,7 +21,7 @@ with temporary_profile("zephium-frames-") as folder, (folder / "err").open("wb")
             for raw in iter(app.stdout.readline, b""):
                 t = raw.decode("utf-8", "replace").strip()
                 if t.startswith("MEASURE "):
-                    if t in ("MEASURE failed", "MEASURE unknown", "MEASURE slow page"):
+                    if t in FAILURES:
                         raise RuntimeError(f"{t} while waiting for {words}")
                     if t[8:].partition(" ")[0] in words: return t
                     if not t.startswith(("MEASURE interactive", "MEASURE draws")): print("  ", t)
@@ -49,9 +51,9 @@ with temporary_profile("zephium-frames-") as folder, (folder / "err").open("wb")
             dog.start()
             clean = failed = False
             for raw in app.stdout:
-                line = raw.strip()
-                clean |= line == b"MEASURE clean"
-                failed |= line == b"MEASURE failed"
+                line = raw.decode("utf-8", "replace").strip()
+                clean |= line == "MEASURE clean"
+                failed |= line in FAILURES
             app.wait()
             print("exit", app.returncode)
             if app.returncode:
