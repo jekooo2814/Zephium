@@ -40,6 +40,13 @@ for (const options of [
 }
 assert.doesNotThrow(() => new Notice("Tagged", {renotify: true, tag: "news"}));
 assert.doesNotThrow(() => new Notice("Quiet", {silent: true, vibrate: undefined}));
+assert.throws(() => new Notice("Invalid", {dir: "RTL"}), {name: "TypeError"});
+assert.equal(new Notice("Default").dir, "auto");
+for (const dir of ["auto", "ltr", "rtl"]) {
+    const directed = new Notice("Text", {dir});
+    assert.equal(directed.dir, dir);
+    assert.equal(Reflect.set(directed, "dir", "other"), false);
+}
 const blocked = new Notice("Updates", {body: "Ready", data: 42});
 let errors = 0;
 blocked.onerror = () => errors++;

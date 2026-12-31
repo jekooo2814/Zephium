@@ -49,6 +49,10 @@
             const rawBody = options?.body;
             const body = rawBody === undefined ? "" : `${rawBody}`;
             const data = options?.data;
+            const rawDir = options?.dir;
+            const dir = rawDir === undefined ? "auto" : `${rawDir}`;
+            if (dir !== "auto" && dir !== "ltr" && dir !== "rtl")
+                throw new TypeError("Invalid notification direction");
             const renotify = options?.renotify;
             const silent = options?.silent;
             const tag = options?.tag;
@@ -59,6 +63,7 @@
                 throw new TypeError("Renotify requires a non-empty tag");
             Object.defineProperties(this, {
                 title: {value: text.slice(0,240).toWellFormed()},
+                dir: {value: dir},
                 body: {value: body.slice(0,720).toWellFormed()},
                 data: {value: structuredClone(data ?? null)}
             });
