@@ -48,7 +48,9 @@ for line in sys.stdin:
         with patch.object(sys, "path", sys.path.copy()), \
                 patch.object(sys, "argv", [str(script), "fixture-shell"]), \
                 patch.object(subprocess, "Popen", launch), \
-                patch("http.server.ThreadingHTTPServer"), redirect_stdout(StringIO()) as output:
+                patch("http.server.ThreadingHTTPServer") as server, redirect_stdout(StringIO()) as output:
+            self.addCleanup(server.return_value.__exit__.assert_called_once)
+            self.addCleanup(server.return_value.__enter__.return_value.shutdown.assert_called_once_with)
             runpy.run_path(str(script))
             return output.getvalue()
 

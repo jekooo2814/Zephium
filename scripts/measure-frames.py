@@ -2,6 +2,7 @@
 
 Usage: measure-frames.py <zephium-shell built by perf-report.sh>. Temporary profile only."""
 import http.server, os, re, subprocess, sys, threading
+from contextlib import contextmanager
 from pathlib import Path
 import runpy
 memory = runpy.run_path(str(Path(__file__).with_name("check-app.py")))["memory"]
@@ -9,8 +10,20 @@ from measure_support import H, temporary_profile
 
 FAILURES = ("MEASURE failed", "MEASURE unknown", "MEASURE slow page")
 
-srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H); threading.Thread(target=srv.serve_forever, daemon=True).start()
-with temporary_profile("zephium-frames-") as folder, (folder / "err").open("wb") as err:
+
+@contextmanager
+def page_server():
+    with http.server.ThreadingHTTPServer(("127.0.0.1", 0), H) as server:
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield server
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+with page_server() as srv, temporary_profile("zephium-frames-") as folder, (folder / "err").open("wb") as err:
     tmp = str(folder)
     env = dict(os.environ, TMPDIR=tmp, TEMP=tmp, TMP=tmp, ZEPHIUM_MEASURE_URL=f"http://127.0.0.1:{srv.server_port}/")
     for key in ("ZEPHIUM_MEASURE_PAIR", "ZEPHIUM_MODEL_ORIGIN", "ZEPHIUM_SEARCH_ORIGIN"):
