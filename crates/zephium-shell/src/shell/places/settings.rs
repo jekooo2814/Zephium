@@ -30,15 +30,20 @@ mod agent;
 mod auth;
 mod browser;
 mod character;
+mod clipboard;
 mod controls;
 mod destinations;
+mod everywhere;
 mod general;
 mod languages;
+mod launcher;
 mod making;
 mod permissions;
 mod shortcuts;
 mod sites;
-mod themes;
+pub(in crate::shell) mod themes;
+pub(super) use destinations::custom as own_search;
+
 use super::hands::At;
 use super::keys::{pressed, shown, KNOWN};
 use super::settings_owned::Row;
@@ -287,7 +292,9 @@ struct Clash {
     command: &'static str,
     keys: String,
     owner: &'static str,
-    with: &'static str,
+    with: SharedString,
+    /// They open this from every app.
+    own: Option<String>,
 }
 
 #[derive(Default)]
@@ -315,7 +322,7 @@ pub(in crate::shell) struct Place {
     mark: Option<Option<std::sync::Arc<gpui::RenderImage>>>,
     editing: Option<String>,
     transfer: Option<gpui::Task<()>>,
-    find: Option<Entity<InputState>>,
+    pub(super) find: Option<Entity<InputState>>,
     /// The search has the keys because the page opened, not by a choice.
     offered: bool,
     /// The character on the page of the agent, while that page is open.
@@ -330,6 +337,8 @@ pub(in crate::shell) struct Place {
     /// The command that gets the next keys pressed.
     listens: Option<(&'static str, gpui::Subscription)>,
     clash: Option<Clash>,
+    /// What the next key pressed opens from every app.
+    gives: Option<everywhere::Gives>,
     key_save: Option<zephium_core::ids::ResourceId>,
     /// Why the last keys pressed can't be used.
     refused: Option<(&'static str, &'static str)>,
@@ -364,6 +373,7 @@ impl Place {
         self.listens = None;
         self.landed = None;
         self.clash = None;
+        self.gives = None;
         self.key_save = None;
         self.refused = None;
         self.saving_startup = None;
@@ -430,6 +440,7 @@ impl Shell {
     }
 
     pub(super) fn leave_account(&mut self) {
+        self.everyday.settings.gives = None;
         self.everyday.settings.account.leave();
     }
 
@@ -453,7 +464,9 @@ impl Shell {
     pub(super) fn settings_escape(&mut self, cx: &mut Context<Self>) -> bool {
         let place = &mut self.everyday.settings;
         place.key_save = None;
-        let left = place.refused.take().is_some()
+        let left = self.everyday.passwords.files.cancel()
+            || place.refused.take().is_some()
+            || place.gives.take().is_some()
             || place.clash.take().is_some()
             || place.listens.take().is_some();
         if left {
@@ -606,7 +619,7 @@ impl Shell {
             .position(|(_, value)| *value == selected)
             .unwrap_or_default();
         let shortcut = self.keys_of("work.dictate").map_or_else(
-            || "Choose a key in Shortcuts.".to_owned(),
+            || "Choose a shortcut for it in Shortcuts.".to_owned(),
             |keys| format!("Hold {keys} to speak, or tap to start and tap again to finish."),
         );
         rows.push((
@@ -793,7 +806,7 @@ impl Shell {
             }
             Group::General => self.general_parts(window, cx),
             Group::Look => self.look_parts(columns, window, cx),
-            Group::Keys => self.key_parts(cx),
+            Group::Keys => self.key_parts(window, cx),
             Group::Search => self.search_parts(window, cx),
             Group::Privacy => self.privacy_parts(window, cx),
             Group::Sites => self.site_parts(window, cx),
@@ -912,31 +925,39 @@ impl Shell {
         };
         let columns = ((page + space::s12()) / (size::kept() * 1.4 + space::s12())) as u16;
         let columns = columns.clamp(1, 4);
-        let body = if words.is_empty() {
-            let parts = self.group_parts(group, columns, window, cx);
-            self.settings_page(parts, window, cx)
-        } else {
-            self.found_settings(columns, &words, window, cx)
-        };
         let title = if words.is_empty() {
             self.tr(group.name())
         } else {
             self.tr("Settings")
         };
-        let content = div()
-            .id("settings-page")
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .track_scroll(&self.places.hands.middle.scroll)
-            .child(body.pt(space::s16()).pb(space::s32() * 2.));
+        let content = if group == Group::Passwords
+            && words.is_empty()
+            && let Some(list) = self.password_list(page, window, cx)
+        {
+            list
+        } else {
+            let body = if words.is_empty() {
+                let parts = self.group_parts(group, columns, window, cx);
+                self.settings_page(parts, window, cx)
+            } else {
+                self.found_settings(columns, &words, window, cx)
+            };
+            div()
+                .id("settings-page")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .track_scroll(&self.places.hands.middle.scroll)
+                .child(body.pt(space::s16()).pb(space::s32() * 2.))
+                .into_any_element()
+        };
         let index = if narrow {
             self.settings_menu(group, &find, find_hint, cx)
         } else {
             self.settings_index(group, words.is_empty(), &find, find_hint, cx)
         };
         let sure = self
-            .render_sure(cx)
+            .render_sure(wide, cx)
             .or_else(|| self.render_profile_sheet(cx));
         let said = self.render_said(gpui::px(0.), cx);
         self.place_frame(At::Middle, "settings", cx)
@@ -1099,7 +1120,7 @@ impl Shell {
         }
     }
 
-    fn turn_group(&mut self, group: Group, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn turn_group(&mut self, group: Group, window: &mut Window, cx: &mut Context<Self>) {
         self.settings_escape(cx);
         self.everyday.settings.group = group;
         self.everyday.settings.landed = None;
@@ -1109,6 +1130,19 @@ impl Shell {
             find.update(cx, |find, cx| find.set_value("", window, cx));
         }
         cx.notify();
+    }
+
+    pub(super) fn password_header(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let parts = self.password_parts(cx);
+        self.settings_page(parts, window, cx)
+            .w_full()
+            .pt(space::s16())
+            .pb(space::s24())
+            .into_any_element()
     }
 
     fn password_parts(&mut self, cx: &mut Context<Self>) -> Vec<Part> {
@@ -1137,7 +1171,7 @@ impl Shell {
     fn turned_to(&mut self, group: Group, cx: &mut Context<Self>) {
         use zephium_host::settings::account::Request;
         self.everyday.passwords.leave();
-        self.everyday.settings.account.leave();
+        self.leave_account();
         match group {
             Group::Account => self.read_account(Request::Read, cx),
             Group::Agent => {
@@ -1149,6 +1183,7 @@ impl Shell {
                 self.read_passkeys();
             }
             Group::Connections => self.read_provider(cx),
+            Group::Keys => crate::launcher::look_after(cx),
             _ => {}
         }
     }
@@ -1199,6 +1234,9 @@ impl Shell {
                 }));
             page = page.child(
                 div()
+                    // Sites and Agent both show "The agent reads". Keep each
+                    // group's row and control IDs local when search joins them.
+                    .id(("settings-results", group as usize))
                     .flex()
                     .flex_col()
                     .flex_none()
@@ -1239,4 +1277,54 @@ impl Shell {
             cx.notify();
         }
     }
+}
+
+#[test]
+fn shortcut_page_and_search_keep_both_site_controls_accessible() -> anyhow::Result<()> {
+    use crate::shell::{bench, Chrome};
+
+    for chrome in [Chrome::Mac, Chrome::Windows] {
+        bench::run_window(bench::Stage::default(), chrome, false, |b| {
+            b.cx.simulate_accessibility_activation(b.window);
+            b.update(|s, _, cx| s.show_settings(Group::Keys, cx))?;
+            b.settle(|_| true, |s| s.everyday.view.is_some())?;
+            let query = "launcher";
+            let prefixes = (0..=query.len()).map(|end| &query[..end]);
+            let singles = "abcdefghijklmnopqrstuvwxyz0123456789";
+            for words in prefixes.chain((0..singles.len()).map(|i| &singles[i..i + 1])) {
+                if !words.is_empty() {
+                    b.update(|s, w, cx| s.find_setting(words, w, cx))?;
+                }
+                b.cx.run_until_parked();
+                let tree = b.cx.update_window(b.window, |_, w, cx| {
+                    w.simulate_next_frame(cx);
+                    w.refresh();
+                    w.draw(cx).clear(cx);
+                    w.debug_a11y_tree_json()
+                        .expect("settings accessibility tree")
+                })?;
+                let tree: serde_json::Value = serde_json::from_str(&tree)?;
+                let nodes = tree["nodes"].as_object().unwrap();
+                let mut ids = std::collections::HashSet::new();
+                for node in nodes.values() {
+                    let id = node["accesskit_id"].as_str().unwrap();
+                    assert!(ids.insert(id), "duplicate {id} for {words:?} on {chrome:?}");
+                }
+                let rows = |name: &str| {
+                    nodes
+                        .values()
+                        .filter(|n| n["aria"]["role"] == "Group" && n["aria"]["label"] == name)
+                        .count()
+                };
+                if query.starts_with(words) {
+                    assert_eq!(rows("Launcher"), 1, "{words:?} on {chrome:?}");
+                }
+                if words == "l" {
+                    assert_eq!(rows("The agent reads"), 2);
+                }
+            }
+            Ok(())
+        })?;
+    }
+    Ok(())
 }

@@ -286,6 +286,7 @@ impl EngineHost {
         #[cfg(target_os = "windows")]
         if let (Some(profile), Some(mut view)) = (profile, removed) {
             // End painting even if a download keeps the controller alive.
+            view.tracks.leave();
             view.results_capture.take();
             let view = if let Some(downloads) = &self.downloads {
                 match downloads.retain_closed_view(view) {
@@ -298,7 +299,20 @@ impl EngineHost {
             } else {
                 view
             };
+            #[cfg(all(debug_assertions, feature = "check-app"))]
+            let tracing = self
+                .browser_processes
+                .get(&profile)
+                .is_some_and(|process| crate::erasure_check::recorded_browser(process.id()));
+            #[cfg(all(debug_assertions, feature = "check-app"))]
+            if tracing {
+                crate::erasure_check::step("close called");
+            }
             let (debt, policy_cleanup_failed) = view.close_explicit();
+            #[cfg(all(debug_assertions, feature = "check-app"))]
+            if tracing {
+                crate::erasure_check::step("close returned");
+            }
             if policy_cleanup_failed {
                 self.fail_content_policy_retirement();
             }
@@ -353,6 +367,13 @@ impl EngineHost {
     ) {
         self.shutdown_common();
         self.retry_windows_cleanup_debts(3);
+        // A failed constructor can return before the last runtime child exits.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        for (profile, (browser, environment)) in self.failed_starts.drain() {
+            if browser.finish(&environment, deadline) {
+                self.construction_unproven.remove(&profile);
+            }
+        }
 
         let mut provenance_valid = self.unverifiable_browser_processes.is_empty()
             && self.construction_unproven.is_empty()
@@ -448,6 +469,79 @@ impl EngineHost {
         (obligations, provenance_valid)
     }
 
+    /// Run behind the individual page closes. Keep policy, profile admission
+    /// and exact process-exit observers intact for the next window.
+    #[cfg(windows)]
+    pub(crate) fn release_windowless_views(
+        &mut self,
+        current: Option<crate::platform::imp::WindowlessWait>,
+    ) {
+        if self.windows_process_shutdown_started || !self.views.is_empty() {
+            return;
+        }
+        self.shutdown_windows_extensions();
+        self.release_spare();
+        // A writer may have finished between close() and this barrier. The
+        // download timer releases the rest as each last writer settles.
+        if let Some(downloads) = &self.downloads {
+            downloads.release_retained_views();
+            if downloads.defer_windowless_wait(current.as_ref()) {
+                return;
+            }
+        }
+        if let Some(current) = current {
+            self.wait_while_windowless(current);
+        }
+    }
+
+    #[cfg(windows)]
+    pub(super) fn wait_while_windowless(&self, current: crate::platform::imp::WindowlessWait) {
+        if current.cancelled()
+            || self.windows_process_shutdown_started
+            || !self.native_resources.is_quiescent()
+            || self.windows_cleanup_invariant_failed
+            || self.native_resource_accounting_failed
+        {
+            return;
+        }
+        let groups = self
+            .browser_processes
+            .iter()
+            .filter_map(|(profile, process)| {
+                let observer = self.browser_process_exit_observers.get(profile)?;
+                if !observer.is_pending()
+                    || self.windows_profile_has_views(*profile)
+                    || self.erasure_tombstones.contains(profile)
+                    || self.unverifiable_browser_processes.contains(profile)
+                    || self.windows_cleanup_debts.contains_key(profile)
+                {
+                    return None;
+                }
+                crate::platform::imp::BrowserProcessShutdownObligation::new(
+                    process.clone(),
+                    observer.proof(),
+                )
+            })
+            .collect();
+        crate::platform::imp::wait_while_windowless(groups, current);
+    }
+
+    #[cfg(windows)]
+    fn close_download_views(&mut self) {
+        if let Some(downloads) = &self.downloads {
+            for view in downloads.take_retained_views() {
+                let profile = view.cleanup_profile;
+                let (debt, failed) = view.close_explicit();
+                if failed {
+                    self.fail_content_policy_retirement();
+                }
+                if let Some(debt) = debt {
+                    self.retain_windows_cleanup_debt(profile, debt);
+                }
+            }
+        }
+    }
+
     fn shutdown_common(&mut self) {
         #[cfg(all(feature = "agentic-browser", any(target_os = "macos", windows)))]
         self.temporary_reader.clear();
@@ -471,18 +565,7 @@ impl EngineHost {
         #[cfg(all(target_os = "windows", feature = "agentic-browser"))]
         self.release_work_profile_cookie_sources(None);
         #[cfg(target_os = "windows")]
-        if let Some(downloads) = &self.downloads {
-            for view in downloads.take_retained_views() {
-                let profile = view.cleanup_profile;
-                let (debt, failed) = view.close_explicit();
-                if failed {
-                    self.fail_content_policy_retirement();
-                }
-                if let Some(debt) = debt {
-                    self.retain_windows_cleanup_debt(profile, debt);
-                }
-            }
-        }
+        self.close_download_views();
         let ids: Vec<ItemId> = self.views.keys().copied().collect();
         for id in ids {
             self.close(id);
@@ -515,7 +598,9 @@ impl EngineHost {
         #[cfg(target_os = "macos")]
         self.macos_ephemeral_data_stores.clear();
         #[cfg(target_os = "macos")]
-        self.scriptlets.end_private();
+        if !self.scriptlets.end_private() {
+            self.native_resource_accounting_failed = true;
+        }
         #[cfg(all(target_os = "macos", feature = "agentic-browser"))]
         self.anonymous_work_stores.clear();
         #[cfg(all(target_os = "windows", feature = "agentic-browser"))]

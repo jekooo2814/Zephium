@@ -110,6 +110,33 @@ impl Walk<'_> {
             (first, again),
         );
         self.at(window).back().await?;
+        #[cfg(windows)]
+        {
+            // Exercise the menu action inside the foreground window's update.
+            // A window count alone also passes when the action is lost.
+            let source = self.eyes[window].handle;
+            let target = self.eyes[0].handle;
+            let before = OPENED.with_borrow(Vec::len);
+            ensure!(system::foreground(source, self.cx)?);
+            self.at(window).update(|_, w, cx| {
+                crate::shell::places::people::open_profile(mine)(w, cx);
+            })?;
+            let start = Instant::now();
+            while !system::foreground(target, self.cx)?
+                || !target.update(self.cx, |_, w, _| w.is_window_active())?
+            {
+                ensure!(
+                    start.elapsed() < Duration::from_secs(4),
+                    "profile switch lost"
+                );
+                self.pause(35).await;
+            }
+            ensure!(record(
+                "profile menu returns to original window",
+                OPENED.with_borrow(Vec::len) == before
+            ));
+        }
+        #[cfg(not(windows))]
         self.front(0).await?;
         let owner = self.visits(0).await?;
         observed("original sign-ins intact", owner == (4, Some(3)), owner);
@@ -167,19 +194,25 @@ impl Walk<'_> {
         self.at(0).ask(words)?;
         let waits = |s: &Shell| s.flow.stop.is_some();
         ensure!(self.at(0).wait("run waits for the person", waits).await?);
+        // The work gets its name from its answer, and there is none yet.
         ensure!(
             self.at(0)
-                .wait("the plan names the workspace", |s| {
-                    s.store.state.canvas.workspace.name == "A7C II and A7 III"
+                .update(|s, _, _| s.store.state.canvas.workspace.name.is_empty())?,
+            "a workspace is named before there is an answer"
+        );
+        ensure!(
+            self.at(0)
+                .wait("the work stands in the sidebar", |s| {
+                    let open = s.workspace();
+                    s.workspace_names().any(|(w, _)| Some(w.id) == open)
                 })
                 .await?
         );
         ensure!(
             self.at(0).update(|s, w, cx| {
                 let model = s.sidebar_model(w, cx);
-                model.rows.iter().any(|row| {
-                    row.strong && row.name == "A7C II and A7 III" && row.name == s.workspace_name()
-                })
+                let mut rows = model.rows.iter();
+                rows.any(|row| row.strong && row.name == s.workspace_name())
             })?,
             "workspace name disagrees with sidebar"
         );

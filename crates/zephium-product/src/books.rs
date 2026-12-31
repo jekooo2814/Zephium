@@ -206,8 +206,27 @@ impl State {
         Ok(op)
     }
 
+    /// What a program from outside wrote on a canvas is a note as any other,
+    /// and gets its file with the first who asks for it.
+    fn file_asked(&mut self, scope: Scope, request: &Book) -> Result<(), Error> {
+        let id = match request {
+            Book::Place(id) => *id,
+            Book::Call(NoteCall::Get { id }) => ResourceId::parse(id).ok_or(Error::Invalid)?,
+            _ => return Ok(()),
+        };
+        let filed = self.books(scope.profile)?.indexed_revision(&id.to_string());
+        if filed.is_none()
+            && let Ok(View::Resource(r)) = self.store.read(scope, self.day, Query::Resource(id))
+        {
+            let now = self.now;
+            migrate(self.books(scope.profile)?, *r, now)?;
+        }
+        Ok(())
+    }
+
     fn book(&mut self, scope: Scope, request: Book) -> Result<NoteResponse, Error> {
         let now = self.now;
+        self.file_asked(scope, &request)?;
         let lib = self.books(scope.profile)?;
         let (pin, reply) = match request {
             Book::Watch(send) => {
@@ -310,4 +329,18 @@ impl ProductService {
             recv.await.map_err(|_| Error::Unavailable)?
         }
     }
+}
+
+/// Build a fresh index from staged Markdown. No database or cached text from
+/// the old notebook becomes authoritative in the new profile.
+pub fn index_import(
+    root: &std::path::Path,
+    old_index: &std::path::Path,
+    profile: ProfileId,
+    now: i64,
+    visit: impl FnMut(ResourceId, String, bool, bool) -> bool,
+) -> Result<bool, Error> {
+    let mut lib = Library::open(root, &profile.to_string()).map_err(|_| Error::Unavailable)?;
+    lib.import_folder(old_index, now, visit)
+        .map_err(|_| Error::Unavailable)
 }

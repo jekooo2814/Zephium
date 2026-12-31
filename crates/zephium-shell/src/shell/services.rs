@@ -38,6 +38,12 @@ impl<T: Default> Drop for Decision<T> {
 
 #[derive(Default)]
 pub(super) struct Services {
+    #[cfg(test)]
+    pub(super) sample: Vec<super::capture::Entry>,
+    #[cfg(test)]
+    pub(super) show_sample: usize,
+    pub(super) stopping: super::capture::Stops,
+    pub(super) shown: super::capture::Shown,
     #[cfg(all(debug_assertions, feature = "check-app"))]
     pub(super) pin: super::check::Target,
     #[cfg(all(debug_assertions, feature = "check-app"))]
@@ -51,12 +57,12 @@ pub(super) struct Services {
     pub(super) anchors: Vec<(Option<zephium_core::ids::ExtensionInstallId>, Mark)>,
     closing: Vec<(ExtensionBrowserRequestId, CardId)>,
     pub(super) own: super::extension_pages::Known,
-    consent: Option<Consent>,
+    pub(super) consent: Option<Consent>,
     pub(super) actions: Option<Arc<ExtensionActionSnapshot>>,
     pub(super) store: super::store_page::StorePage,
 }
 
-struct Consent {
+pub(super) struct Consent {
     request: u64,
     title: String,
     details: String,
@@ -360,17 +366,6 @@ fn valid_access(r: &WebExtensionAccessRequest) -> bool {
             })
 }
 
-fn capture_button(camera: bool, microphone: bool) -> Button {
-    let (sign, name) = match (camera, microphone) {
-        (true, true) => (Sign::Camera, "Stop camera and microphone"),
-        (true, false) => (Sign::Camera, "Stop camera"),
-        _ => (Sign::Speak, "Stop microphone"),
-    };
-    Button::icon("stop-capture", sign, name)
-        .kind(zephium_ui::parts::ButtonKind::Danger)
-        .on(true)
-}
-
 fn playback_line(index: usize, playing: bool) -> MenuItem {
     let (sign, verb) = if playing {
         (Sign::Pause, "Pause")
@@ -386,6 +381,10 @@ fn page_line(index: usize) -> MenuItem {
 
 impl Shell {
     pub(super) fn media_count(&self) -> usize {
+        #[cfg(test)]
+        if !self.services.sample.is_empty() {
+            return 1;
+        }
         self.pages.borrow().main.as_ref().map_or(0, |main| {
             let main = main.borrow();
             let mut sound = false;
@@ -427,8 +426,11 @@ impl Shell {
         playing == play || main.engine.media_action(item, action) == NativeDispatch::Scheduled
     }
 
-    pub(super) fn media_buttons(&self, cx: &Context<Self>) -> Option<AnyElement> {
-        use zephium_core::ports::engine::{CaptureDeviceState, NativeDispatch};
+    pub(super) fn media_buttons(&mut self, cx: &Context<Self>) -> Option<AnyElement> {
+        #[cfg(test)]
+        if !self.services.sample.is_empty() {
+            return Some(self.capture_button(self.services.sample.clone(), cx));
+        }
         let main = self.pages.borrow().main.clone()?;
         let main = main.borrow();
         let mut sounds = main.media_pages().collect::<Vec<_>>();
@@ -437,17 +439,39 @@ impl Shell {
         }
         let mut menu = Menu::new("playing", size::menu_choices());
         let mut capture = Vec::new();
-        let (mut camera, mut microphone) = (false, false);
+
         let mut title = None;
         sounds.sort_by_key(|(_, p)| p.stage);
         for (i, (card, p)) in sounds.into_iter().enumerate() {
             let item = p.item;
             if p.devices().is_capturing()
-                && let Some(nav) = p.state_navigation()
+                && let Some(navigation) = p.capture_navigation()
             {
-                camera |= p.devices().camera != CaptureDeviceState::None;
-                microphone |= p.devices().microphone != CaptureDeviceState::None;
-                capture.push((item, nav));
+                let key = (card, item, navigation, p.devices().stop_generation);
+                if cfg!(windows)
+                    && p.state_navigation() == Some(navigation)
+                    && !self.services.stopping.contains_key(&key)
+                {
+                    self.services.shown.insert(key, p.devices());
+                }
+                let (scope, app) = p.location();
+                let site = p.capture_site().unwrap_or("Page").to_owned();
+                let title = p.capture_title();
+                let name = if title.is_empty() {
+                    site.clone()
+                } else {
+                    title.to_owned()
+                };
+                capture.push(super::capture::Entry {
+                    site,
+                    card,
+                    item,
+                    navigation,
+                    scope,
+                    app,
+                    name,
+                    devices: p.devices(),
+                });
             }
             let Some((name, playing)) = p.playback() else {
                 continue;
@@ -508,20 +532,7 @@ impl Shell {
             return None;
         }
         if !capture.is_empty() {
-            controls = controls.child(capture_button(camera, microphone).on_press(self.on_shell(
-                cx,
-                move |this, _, cx| {
-                    let ok = this.pages.borrow().main.as_ref().is_some_and(|m| {
-                        let m = m.borrow();
-                        capture.iter().fold(true, |ok, &(id, nav)| {
-                            m.engine.stop_media_capture(id, nav) == NativeDispatch::Scheduled && ok
-                        })
-                    });
-                    if !ok {
-                        this.notice("Couldn’t stop capture. Close the page.", cx)
-                    }
-                },
-            )));
+            controls = controls.child(self.capture_button(capture, cx));
         }
         Some(controls.into_any_element())
     }

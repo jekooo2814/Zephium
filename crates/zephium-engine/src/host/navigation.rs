@@ -4,7 +4,8 @@ use std::sync::Arc;
 use zephium_core::ids::ItemId;
 use zephium_core::navigation;
 use zephium_core::ports::engine::{
-    EngineEvent, NativeAction, NavigationPresentationId, NavigationRequestId,
+    EngineEvent, NativeAction, NavigationFailureReason, NavigationPresentationId,
+    NavigationRequestId,
 };
 
 use crate::navigation_epoch::{NavigationEpoch, NavigationEpochTracker};
@@ -27,7 +28,7 @@ fn classify_observed_url(url: Option<String>) -> ObservedUrl {
     match url {
         None => ObservedUrl::Unavailable,
         Some(url) if url.is_empty() => ObservedUrl::Unavailable,
-        Some(url) if navigation::is_browser_target_str(&url) => ObservedUrl::Allowed(url),
+        Some(url) if crate::document::observed(&url) => ObservedUrl::Allowed(url),
         Some(_) => ObservedUrl::Forbidden,
     }
 }
@@ -68,7 +69,7 @@ fn navigation_observation_events(
     // A single native notification produces at most these two bounded events,
     // and duplicate Source/History/KVO notifications become no-ops.
     let mut events = Vec::with_capacity(2);
-    if let Some(url) = url.filter(|url| navigation::is_browser_target_str(url))
+    if let Some(url) = url.filter(|url| crate::document::observed(url))
         && previous.url.as_deref() != Some(url)
     {
         let url = url.to_owned();
@@ -91,11 +92,13 @@ fn navigation_observation_events(
 /// How a main-frame navigation that did not commit ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum FailedNavigationEnd {
-    Failed,
+    Failed {
+        /// WebView2's error document took the place of the shown page.
+        replaced: bool,
+        reason: NavigationFailureReason,
+    },
     /// Stopped or turned into a download: not a failure.
     Cancelled,
-    /// WebView2's error document took the place of the shown page.
-    PageReplaced,
 }
 
 fn restored_navigation_can_present(
@@ -345,8 +348,8 @@ impl EngineHost {
                 // withhold its history facts until a later valid observation.
                 return false;
             }
-            ObservedUrl::Allowed(url) => url,
-            ObservedUrl::Forbidden => {
+            ObservedUrl::Allowed(url) if event_permit.allows_navigation(&url) => url,
+            ObservedUrl::Forbidden | ObservedUrl::Allowed(_) => {
                 // A native getter may pump the run loop. Revalidate the exact
                 // physical generation and committed epoch before closing so a
                 // stale observation can never tear down its replacement.
@@ -419,26 +422,7 @@ impl EngineHost {
             );
             self.refresh_document_styles(id);
         }
-        #[cfg(target_os = "macos")]
-        if let Some(view) = self
-            .views
-            .get(&id)
-            .filter(|view| view.navigation.current_committed() == Some(epoch))
-        {
-            let state = crate::platform::macos::capture::sample(
-                &crate::platform::macos::native_webview(&view.view),
-            );
-            if view.navigation.current_committed() == Some(epoch) {
-                event_permit.emit(
-                    &self.sink,
-                    EngineEvent::MediaCaptureChanged {
-                        id,
-                        navigation: epoch.presentation_id(),
-                        state,
-                    },
-                );
-            }
-        }
+        self.observe_tracks(id, epoch, &url);
         self.navigation_snapshots
             .get(&id)
             .and_then(|snapshot| snapshot.url.as_deref())
@@ -604,6 +588,8 @@ impl EngineHost {
         let Some(view) = self.views.get_mut(&id) else {
             return;
         };
+        #[cfg(any(target_os = "macos", windows))]
+        let watch_scroll = !view.presentable && view.event_permit.document.is_none();
         view.presentable = true;
         view.nonpresentable_bootstrap = None;
         // Publish only after every stage retained the exact readiness fact.
@@ -629,6 +615,10 @@ impl EngineHost {
             // than trusting or replaying an earlier callback payload.
             self.emit_title_observation(id, source_permit, source_navigation, epoch);
             self.refresh_generic_styles(id);
+            #[cfg(any(target_os = "macos", windows))]
+            if watch_scroll {
+                super::scroll::watch(self, id, epoch, source_permit);
+            }
         }
     }
 
@@ -721,7 +711,9 @@ impl EngineHost {
         if current != restored {
             return;
         }
-        if let Some(restored) = restored.filter(|_| ending == FailedNavigationEnd::PageReplaced) {
+        if let Some(restored) = restored
+            && matches!(ending, FailedNavigationEnd::Failed { replaced: true, .. })
+        {
             self.keep_replaced_document_hidden(id, source_navigation, restored);
             return;
         }
@@ -739,14 +731,22 @@ impl EngineHost {
             return;
         }
 
-        if ending == FailedNavigationEnd::Cancelled {
+        let FailedNavigationEnd::Failed { reason, .. } = ending else {
             // A policy cancellation (including conversion to WKDownload) did
             // not fail controller construction. Keep its uncommitted view
             // hidden and reusable. Closing here would revoke a pending native
             // download save panel before the user can choose its destination.
             return;
+        };
+        #[cfg(windows)]
+        eprintln!(
+            "view-create: provisional first-load navigation failed before commit reason={reason:?}"
+        );
+        #[cfg(not(windows))]
+        {
+            let _ = reason;
+            eprintln!("view-create: provisional first-load navigation failed before commit");
         }
-        eprintln!("view-create: provisional first-load navigation failed before commit");
         self.close(id);
         if let Some(token) = token {
             self.sink

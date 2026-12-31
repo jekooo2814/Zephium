@@ -1,5 +1,7 @@
 //! The keys of every command: seen, searched, and changed by pressing them.
 
+use zephium_core::commands;
+
 use super::*;
 
 /// Its keys as people write them when they look for a key: "cmd shift t".
@@ -65,7 +67,7 @@ impl Shell {
                 let Some(keys) = pressed(k, cx) else {
                     self.everyday.settings.refused = Some((
                         command,
-                        "This key can’t be used on your keyboard. Choose another.",
+                        "This shortcut can’t be used on your keyboard. Choose another.",
                     ));
                     cx.notify();
                     return true;
@@ -80,14 +82,14 @@ impl Shell {
     fn use_keys(&mut self, command: &'static str, keys: String, cx: &mut Context<Self>) {
         use zephium_core::accelerator::{Accelerator, Platform};
         if Accelerator::parse(&keys, Platform::CURRENT)
-            .is_none_or(|a| a.bindable(Platform::CURRENT).is_err())
+            .is_none_or(|a| commands::takes(command, &a, Platform::CURRENT).is_err())
         {
             self.everyday.settings.refused = Some((
                 command,
                 if cfg!(target_os = "macos") {
-                    "These keys belong to the system or to writing. Add ⌘ or ⌃ to them."
+                    "This shortcut belongs to the system or to writing. Add ⌘ or ⌃ to it."
                 } else {
-                    "These keys belong to the system or to writing. Add Ctrl to them."
+                    "This shortcut belongs to the system or to writing. Add Ctrl to it."
                 },
             ));
             return;
@@ -96,7 +98,6 @@ impl Shell {
     }
 
     fn key_clash(&self, command: &'static str, keys: &str) -> Option<Clash> {
-        use zephium_core::commands;
         let map = &self.everyday.view.as_ref()?.settings.value.keymap;
         let other = map.iter().find(|e| {
             e.customizable && e.id != command && e.accelerator.as_deref() == Some(keys)
@@ -111,7 +112,8 @@ impl Shell {
             command,
             keys: keys.into(),
             owner: owner.id,
-            with,
+            with: with.into(),
+            own: None,
         })
     }
 
@@ -124,9 +126,22 @@ impl Shell {
     ) {
         self.settings_escape(cx);
         if replace.is_none()
+            && let Some(keys) = &keys
+            && let Some(had) = crate::launcher::shown_with(&shown(keys), cx)
+        {
+            self.everyday.settings.clash = Some(Clash {
+                command,
+                keys: keys.clone(),
+                owner: "",
+                with: had.name.into(),
+                own: Some(had.of),
+            });
+            return cx.notify();
+        }
+        if replace.is_none()
             && let Some(clash) = keys.as_deref().and_then(|k| self.key_clash(command, k))
         {
-            let runs = zephium_core::commands::runs_as(clash.owner);
+            let runs = commands::runs_as(clash.owner);
             if KNOWN.iter().any(|k| k.id == runs) {
                 self.everyday.settings.clash = Some(clash);
                 cx.notify();
@@ -165,15 +180,15 @@ impl Shell {
         );
     }
 
-    pub(super) fn key_parts(&mut self, cx: &mut Context<Self>) -> Vec<Part> {
+    pub(super) fn key_parts(&mut self, window: &Window, cx: &mut Context<Self>) -> Vec<Part> {
         let keymap = self
             .everyday
             .view
             .as_ref()
             .map(|v| v.settings.value.keymap.clone())
             .unwrap_or_default();
+        let mut parts = vec![self.everywhere_part(window, cx)];
         let place = &self.everyday.settings;
-        let mut parts: Vec<Part> = Vec::new();
         for (n, known) in KNOWN.iter().enumerate() {
             if parts.last().is_none_or(|part| part.title != known.group) {
                 parts.push(Part::new(known.group, Vec::new()).close());
@@ -196,14 +211,16 @@ impl Shell {
                 }
             }));
             let customized = entry.is_some_and(|e| e.customized);
+            let has = clash.is_some() || keys.is_some();
+            let still = clash.is_none() && !listening;
             let control = div()
                 .flex()
                 .items_center()
                 .gap(space::s4())
-                .when(customized && clash.is_none() && !listening, |el| {
+                .when(customized && still, |el| {
                     let default = entry.and_then(|e| e.default_accelerator.clone());
                     el.child(
-                        Button::icon(("reset-keys", n), Sign::Reload, "Use the usual keys")
+                        Button::icon(("reset-keys", n), Sign::Reload, "Use the usual shortcut")
                             .size(ButtonSize::Small)
                             .on_press(act(cx, move |this, _, cx| {
                                 this.bind(id, default.clone(), None, cx)
@@ -212,7 +229,8 @@ impl Shell {
                 })
                 .when_some(clash, |el, clash| {
                     let keys = clash.keys.clone();
-                    let owner = clash.owner;
+                    let owner = (clash.own.is_none()).then_some(clash.owner);
+                    let own = clash.own.clone();
                     el.child(
                         Button::new(("keep-keys", n), "Leave it")
                             .kind(ButtonKind::Bare)
@@ -225,14 +243,17 @@ impl Shell {
                         Button::new(("take-keys", n), "Use it here")
                             .size(ButtonSize::Small)
                             .on_press(act(cx, move |this, _, cx| {
-                                this.bind(id, Some(keys.clone()), Some(owner), cx);
+                                if let Some(own) = &own {
+                                    crate::launcher::take_away(own, cx);
+                                }
+                                this.bind(id, Some(keys.clone()), owner, cx);
                             })),
                     )
                 })
                 // The keys end where the line under them does.
                 .child(
                     div()
-                        .when(!listening, |el| el.mr(-space::s8()))
+                        .when(!listening && has, |el| el.mr(-space::s8()))
                         .child(plate),
                 );
             let mut row = SettingRow::new(("command", n), known.name).control(control);
@@ -243,21 +264,13 @@ impl Shell {
                     clash.with
                 ));
             } else if listening {
-                row = row.about("Escape leaves it as it is. Delete takes the keys away.");
-            } else if id == "launcher.toggle" {
-                row = row.about(
-                    "While Zephium is running. Press Delete while recording to turn it off.",
-                );
+                row = row.about("Escape leaves it as it is. Delete removes the shortcut.");
             }
             row = row.error(
                 place
                     .refused
                     .filter(|(refused, _)| *refused == id)
-                    .map(|(_, why)| why)
-                    .or_else(|| {
-                        (id == "launcher.toggle" && crate::launcher::refused(cx))
-                            .then_some("The system refused this shortcut. Choose another.")
-                    }),
+                    .map(|(_, why)| why),
             );
             let part = parts.len() - 1;
             parts[part].rows.push((
@@ -379,7 +392,7 @@ fn a_command_that_does_nothing_here_gives_up_its_keys_unasked() -> anyhow::Resul
                 .keymap
                 .iter()
                 .find_map(|e| {
-                    let runs = zephium_core::commands::runs_as(&e.id);
+                    let runs = commands::runs_as(&e.id);
                     let here = KNOWN.iter().any(|k| k.id == runs);
                     let keys = e.accelerator.clone()?;
                     (e.customizable && !here).then(|| (e.id.clone(), keys))

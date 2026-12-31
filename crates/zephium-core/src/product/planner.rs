@@ -18,6 +18,8 @@ pub enum TaskList {
     /// what was finished today.
     #[default]
     Today,
+    /// Written down, and not yet given a day or a list.
+    Inbox,
     Upcoming,
     Anytime,
     Someday,
@@ -35,6 +37,32 @@ pub struct TaskProject {
     pub title: String,
     pub notes: String,
     pub headings: Vec<String>,
+    /// The colour it is told by.
+    pub ink: u8,
+}
+
+impl TaskProject {
+    /// The colours a list can have. The first is for one that chose none.
+    pub const INKS: u8 = 10;
+
+    /// The colour the fewest of these have, for the next one.
+    pub fn next_ink(all: &[Self]) -> u8 {
+        let used = |ink: &u8| all.iter().filter(|p| p.ink == *ink).count();
+        (1..Self::INKS).min_by_key(used).unwrap_or(1)
+    }
+}
+
+/// How many tasks are open in each list, and on each of the days ahead.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TaskCounts {
+    pub inbox: usize,
+    /// Due today or before.
+    pub today: usize,
+    pub upcoming: usize,
+    pub someday: usize,
+    pub projects: Vec<(ResourceId, usize)>,
+    /// From today on.
+    pub days: Vec<(Date, usize)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -95,6 +123,9 @@ pub enum TaskChange {
     /// A day, the time it starts and how many minutes, all at once.
     Span(Date, String, u32),
     Deadline(Option<Date>),
+    /// How many minutes before its time it is brought to mind. Without a
+    /// number it is said when it is time.
+    Remind(Option<u16>),
     Someday,
     Priority(TaskPriority),
     /// Puts a label on it, or takes it off.
@@ -131,6 +162,8 @@ pub struct Reminders {
     pub say: Option<String>,
     /// What came since yesterday and is not dealt with, the newest first.
     pub due: Vec<Due>,
+    /// When there is something to say again, if nothing changes.
+    pub next: Option<(Date, u16)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -194,6 +227,22 @@ pub struct Assignment {
     pub review: bool,
     /// Absolute time, independent of the task's due date.
     pub start_ms: Option<i64>,
+    /// What of the task the person does not want to give along.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub without: Vec<Along>,
+}
+
+/// A part of a task that goes to whoever does it, beside its name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Along {
+    Notes,
+    /// The steps that are still open.
+    Steps,
+    /// The passage it was noted from.
+    Source,
+    /// What the steps before it came to, and what they made.
+    Before,
+    Card(CardId),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -202,6 +251,9 @@ pub struct PlanStep {
     pub assignment: Assignment,
     /// Zero-based positions earlier in this same proposal.
     pub after: Vec<u8>,
+    /// The day it is meant for, where one was named.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub due: Option<Date>,
 }
 
 pub fn valid_plan(steps: &[PlanStep]) -> bool {
@@ -221,6 +273,7 @@ impl Assignment {
     pub fn valid(&self) -> bool {
         self.start_ms
             .is_none_or(|t| (0..=253402300799999).contains(&t))
+            && self.without.len() <= 64
             && match &self.doer {
                 Doer::Coding { agent, folder } => {
                     bounded(agent, 256)
@@ -376,7 +429,8 @@ pub enum Drive {
     Failed(ResourceId, String),
     Report(ResourceId, WorkState, String),
     Take(ResourceId, ResourceId),
-    Announce(ResourceId, String),
+    /// Who, what it is at, and the run it is at it in, where it has begun.
+    Announce(ResourceId, String, Option<ResourceId>),
     Say {
         client: ResourceId,
         run: ResourceId,

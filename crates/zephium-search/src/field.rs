@@ -23,6 +23,7 @@ pub enum Action {
     Mode(Mode),
 }
 
+#[derive(Clone)]
 pub struct Suggestion {
     pub title: String,
     pub kind: Option<&'static str>,
@@ -231,7 +232,8 @@ impl Field {
         if let Some(hit) = self.titles.get(&normalized(text)) {
             return Ok(switch(hit));
         }
-        if let Some((_, url)) = crate::known_site(text) {
+        // Who types the name of a company looks it up; a mailbox is opened.
+        if let Some((_, url)) = crate::place_to_use(text) {
             return Ok(self
                 .urls
                 .get(&url)
@@ -335,6 +337,14 @@ impl Field {
             && (!destinations.is_empty() || top.is_empty() && !stale)
         {
             out.push(search());
+            // Its own site is one step away.
+            let home = crate::known_site(input).map(|(_, url)| Action::Address(url));
+            out.extend(
+                destinations
+                    .iter()
+                    .find(|r| Some(&r.action) == home.as_ref())
+                    .cloned(),
+            );
         }
         if matches!(
             action,
@@ -436,6 +446,9 @@ pub struct WebSuggestions {
 }
 
 impl WebSuggestions {
+    pub fn phrases(&self) -> &[String] {
+        &self.phrases
+    }
     /// Bounded OpenSearch response supplied by the profile's suggestion transport.
     pub fn parse(profile: ProfileId, query: &str, body: &[u8]) -> Result<Self> {
         if !remote_query_allowed(query) || body.len() > 32 * 1024 {

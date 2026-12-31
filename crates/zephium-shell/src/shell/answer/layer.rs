@@ -35,13 +35,17 @@ pub struct AnswerLayer {
     pub(super) evened: HashMap<u64, f32>,
     /// All of it was there before it was first drawn, so nothing comes in.
     pub(super) settled: bool,
+    /// It stands on the canvas, where the person can write in it.
+    pub(super) free: bool,
     /// The thing the pointer is on, and the one that is asked about.
     pub(super) at: Option<usize>,
     pub(super) about: Option<(usize, SharedString)>,
     /// Where its things stand, so that one put elsewhere goes there.
     pub(super) spots: std::rc::Rc<std::cell::RefCell<super::stands::glide::Spots>>,
-    /// The page whose picture stands large in it.
-    pub(super) large: Option<Cite>,
+    /// What they said about it, which had all of it written again.
+    pub(super) renewed: super::stands::Renewed,
+    /// The lines of its tables, while they are being filled in.
+    pub(super) tables: super::stands::Tables,
     /// The pages that stand in it as things of their own.
     pub(super) stood: Vec<Cite>,
     /// What was asked on from this answer, once it is an earlier one, and
@@ -66,6 +70,8 @@ pub struct AnswerLayer {
     pub(super) looks: Looks,
     /// The composition's size in canvas units, as last laid out.
     pub(super) extent: std::rc::Rc<std::cell::Cell<Option<Point>>>,
+    /// The nearness it was measured at.
+    pub(super) measured_at: std::rc::Rc<std::cell::Cell<f32>>,
     #[cfg(feature = "check-app")]
     pub(in crate::shell) measured: Option<super::sheet::Probe>,
     /// Where the button stands that asks again with what is set now.
@@ -94,9 +100,20 @@ pub struct AnswerLayer {
     pub(super) fold_high: std::rc::Rc<std::cell::Cell<f32>>,
     /// When each page was first opened.
     pub(super) landed: HashMap<String, Instant>,
+    /// The search as it branches out while it is read.
+    pub(super) reads: super::stands::comes::Reads,
+    /// The note that holds what the answer wrote, while nobody put it
+    /// elsewhere, and its words once they are there.
+    pub(super) noted: Option<(CardId, Option<SharedString>)>,
     /// The person has had the finished answer before them.
     seen: bool,
     pub(super) further: Option<(Entity<InputState>, gpui::Subscription)>,
+    /// Where they answer what it asks while it works.
+    pub(super) reply: Option<(Entity<InputState>, gpui::Subscription)>,
+    /// What of that the answer went by they put something else in place of.
+    pub(super) changed: Option<String>,
+    /// The place in it that is written in.
+    pub(super) writing: Option<super::hands::Writing>,
     /// Where the light of a ring stands, for a still picture.
     pub(super) turning: zephium_ui::parts::Turning,
 }
@@ -118,6 +135,15 @@ pub(super) struct Sight {
 }
 
 impl Sight {
+    /// Of something that lies on no canvas.
+    pub fn still(width: f32, scale: Scale, look: Look) -> Self {
+        Self {
+            camera: Camera::default(),
+            view: Rect::new(0., 0., width, width),
+            scale,
+            look,
+        }
+    }
     pub fn at(&self, world: Rect) -> Rect {
         let r = self.camera.project(world, self.view);
         r.translated(Point::default() - self.view.origin)
@@ -170,26 +196,32 @@ impl Sight {
 }
 
 impl AnswerLayer {
+    /// The words of an answer that is only told, with the pages they rest on.
+    #[cfg(test)]
+    pub(in crate::shell) fn margin_words(
+        &self,
+        doc: &AnswerView,
+        words: &[zephium_host::cards::runs::Span],
+        cx: &gpui::App,
+    ) -> Vec<zephium_ui::parts::answer::Run> {
+        self.runs(doc, words, &Sight::still(0., Scale(1.), cx.look()))
+    }
+
     pub(in crate::shell) fn margin(
         &mut self,
         doc: &AnswerView,
         width: f32,
         trace: Trace,
-        marks: Vec<Vec<AnyElement>>,
+        (marks, led): (Vec<Vec<AnyElement>>, bool),
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         use zephium_ui::{
             parts::Typed as _,
             tokens::{space, text},
         };
-        let sight = Sight {
-            camera: Camera::default(),
-            view: Rect::new(0., 0., width, width),
-            scale: Scale(1.),
-            look: cx.look(),
-        };
+        let sight = Sight::still(width, Scale(1.), cx.look());
         if let Some(layout) = &doc.stands {
-            return vec![self.column(doc, layout, width, (&sight, &trace), cx)];
+            return vec![self.column(doc, layout, (width, led), (&sight, &trace), cx)];
         }
         if doc.written() {
             return vec![self.paper_of(doc, width, (&sight, &trace), (false, false), cx)];
@@ -239,6 +271,21 @@ impl AnswerLayer {
             .collect()
     }
 
+    /// One stretch of a written answer, where it stands among others as a row
+    /// of a conversation.
+    pub(in crate::shell) fn margin_part(
+        &mut self,
+        doc: &AnswerView,
+        part: (super::Stretch, Option<usize>, Option<&Block>),
+        width: f32,
+        trace: &Trace,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let sight = Sight::still(width, Scale(1.), cx.look());
+        self.free = false;
+        self.stretch(doc, part, width, (&sight, trace), false, cx)
+    }
+
     pub fn new(canvas: Entity<Canvas>, cx: &mut Context<Self>) -> Self {
         Self {
             canvas: Some(canvas.downgrade()),
@@ -263,10 +310,12 @@ impl AnswerLayer {
             came: HashMap::new(),
             evened: HashMap::new(),
             settled: false,
+            free: false,
             at: None,
             about: None,
             spots: Default::default(),
-            large: None,
+            renewed: Default::default(),
+            tables: Default::default(),
             stood: vec![],
             followed: None,
             led: None,
@@ -280,6 +329,7 @@ impl AnswerLayer {
             icons: Default::default(),
             looks: Default::default(),
             extent: Default::default(),
+            measured_at: Default::default(),
             #[cfg(feature = "check-app")]
             measured: None,
             #[cfg(all(debug_assertions, feature = "check-app"))]
@@ -297,8 +347,13 @@ impl AnswerLayer {
             far: Opening::fold(),
             fold_high: Default::default(),
             landed: HashMap::new(),
+            reads: Default::default(),
+            noted: None,
             seen: false,
             further: None,
+            reply: None,
+            changed: None,
+            writing: None,
             turning: zephium_ui::parts::Turning::Going,
         }
     }
@@ -317,7 +372,7 @@ impl AnswerLayer {
         self.turning = zephium_ui::parts::Turning::Caught(seconds);
     }
 
-    pub(super) fn place(&self) -> Option<(CardId, Point)> {
+    pub(in crate::shell) fn place(&self) -> Option<(CardId, Point)> {
         self.doc.as_ref().map(|(v, at)| (v.card, *at))
     }
 
@@ -332,13 +387,17 @@ impl AnswerLayer {
     pub fn extend_answer(&mut self, asked: SharedString, at: Point, cx: &mut Context<Self>) {
         if let Some(doc) = self.doc.take() {
             self.further = None;
+            self.writing = None;
             let next = QuestionCard {
                 hits: vec![],
+                asks: None,
+                given: None,
+                threads: vec![],
                 pages: vec![],
+                shows: None,
                 at,
                 words: asked.clone(),
                 plan: vec![],
-                kept: SharedString::default(),
                 done: false,
             };
             let question = self.question.replace(next);
@@ -409,6 +468,16 @@ impl AnswerLayer {
         earlier.chain(self.paper()).reduce(crate::model::union)
     }
 
+    /// Its height has been seen, and is no guess.
+    pub(in crate::shell) fn is_measured(&self) -> bool {
+        self.extent.get().is_some()
+    }
+
+    /// They said something to it, and it is gone through again.
+    pub(in crate::shell) fn has_reply(&self) -> bool {
+        self.doc.as_ref().is_some_and(|(doc, _)| doc.said.is_some())
+    }
+
     /// Whether anything of it, now or earlier, is on its way.
     fn moves(&self, cx: &gpui::App) -> bool {
         self.busy() || self.history.iter().any(|t| t.read(cx).busy())
@@ -431,11 +500,23 @@ impl AnswerLayer {
         previous.update(cx, |layer, _| layer.prior_events = Some(events));
     }
 
+    pub(in crate::shell) fn set_note(
+        &mut self,
+        noted: Option<(CardId, Option<SharedString>)>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.noted != noted {
+            self.noted = noted;
+            cx.notify();
+        }
+    }
+
     pub fn set_question(&mut self, question: Option<QuestionCard>, cx: &mut Context<Self>) {
         match &question {
             Some(q) => self.note_landed(q, q.done || cx.look().reduce_motion),
             None => {
                 self.landed.clear();
+                self.forget_reads(cx);
                 self.history.clear();
             }
         }
@@ -453,6 +534,7 @@ impl AnswerLayer {
             self.unfolded = false;
             self.failures = false;
             self.landed.clear();
+            self.forget_reads(cx);
             self.fold = Opening::fold();
             self.seen = false;
         }
@@ -493,10 +575,13 @@ impl AnswerLayer {
         };
         if other {
             self.further = None;
+            self.writing = None;
             self.hover = None;
             self.over = None;
             self.arrived.clear();
             self.came.clear();
+            self.renewed = Default::default();
+            self.tables.clear();
             self.evened.clear();
             self.at = None;
             self.about = None;
@@ -538,6 +623,7 @@ impl AnswerLayer {
                 self.picks.clear();
             }
         }
+        let waited = self.doc.as_ref().map(|(old, _)| old.asks_back());
         if let (Some((old, _)), Some((new, _))) = (self.doc.take(), &doc)
             && old.card == new.card
             && !cx.look().reduce_motion
@@ -548,6 +634,17 @@ impl AnswerLayer {
             && !self.moved(view)
         {
             self.first = Some(First::of(view));
+        }
+        if let Some((view, _)) = &doc {
+            self.renewed.turn(view);
+            // The field under it says what it is for.
+            if view.next.is_none()
+                && waited.is_some_and(|was| was != view.asks_back())
+                && let Some((state, _)) = &self.further
+                && state.read(cx).value().is_empty()
+            {
+                self.further = None;
+            }
         }
         self.doc = doc.map(|(view, at)| (std::rc::Rc::new(view), at));
         self.plan = None;
@@ -568,6 +665,18 @@ impl AnswerLayer {
         self.first.as_ref().is_some_and(|f| f.name != view.name())
     }
 
+    /// Whether it says yet what it comes to.
+    pub(in crate::shell) fn says(&self) -> bool {
+        (self.doc.as_ref()).is_some_and(|(doc, _)| doc.stands.is_some())
+    }
+
+    /// Whether one line says all of it.
+    pub(in crate::shell) fn is_a_line(&self) -> bool {
+        use zephium_host::cards::runs::Stands;
+        let stands = self.doc.as_ref().and_then(|(doc, _)| doc.stands.as_ref());
+        stands.is_some_and(|s| matches!(s.stands, Stands::Fact(_) | Stands::Said))
+    }
+
     /// The answer's extent on the canvas, for the camera.
     pub fn bounds(&self) -> Option<Rect> {
         let (view, at) = self.doc.as_ref()?;
@@ -584,6 +693,16 @@ impl AnswerLayer {
     /// Remembers where rows and bars were, so they travel to where they go,
     /// and which values are new.
     fn note_moves(&mut self, old: &AnswerView, new: &AnswerView, now: Instant) {
+        use zephium_host::cards::runs::Stands;
+        let pick = |view: &AnswerView| match &view.stands.as_ref()?.stands {
+            Stands::Choice { pick, table, .. } => Some((*table, (*pick)?)),
+            _ => None,
+        };
+        if let (Some((table, was)), Some((_, now_at))) = (pick(old), pick(new))
+            && was != now_at
+        {
+            self.left.insert(table, (was, now));
+        }
         for b in &new.blocks {
             let Some(before) = old.blocks.iter().find(|o| o.id == b.id) else {
                 continue;
@@ -679,16 +798,19 @@ impl AnswerLayer {
     }
 
     /// Whether anything still moves.
-    fn busy(&self) -> bool {
+    pub(in crate::shell) fn busy(&self) -> bool {
         let open = motion::open();
         self.moving.values().any(|m| m.1.elapsed() < open)
             || self.bars.values().any(|m| m.1.elapsed() < open)
             || self.left.values().any(|m| m.1.elapsed() < open)
             || self.arrived.values().any(|at| at.elapsed() < open)
             || self.came.values().any(|at| at.elapsed() < open)
+            || self.renewed.moves()
+            || self.tables.moves()
             || self.spots.borrow().moving()
             || self.fresh.values().any(|at| at.elapsed() < motion::fresh())
-            || self.landed.values().any(|at| at.elapsed() < open)
+            || self.landed.values().any(|at| at.elapsed() < motion::pen())
+            || self.reads.moving()
             || self
                 .wide
                 .is_some_and(|(from, to, at)| from != to && at.elapsed() < open)
@@ -854,6 +976,8 @@ pub(super) fn row_tops(order: &[(usize, bool)]) -> (Vec<(usize, f32)>, Option<f3
 
 impl Render for AnswerLayer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(test)]
+        crate::shell::bench::ANSWER.with(|n| n.set(n.get() + 1));
         let root = div()
             .quantize_glyphs()
             .absolute()
@@ -898,8 +1022,10 @@ pub(super) fn test_answer(card: u128) -> AnswerView {
         asked: "What is the next stop?".into(),
         blocks: vec![],
         sources: vec![],
+        said: None,
         next: None,
         stands: None,
+        road: None,
     }
 }
 

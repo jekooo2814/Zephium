@@ -2,6 +2,7 @@
 use crate::{
     owner::{Feed, Owner, Result, STALE},
     settings::Settings,
+    spot::Spot,
 };
 use std::sync::{
     atomic::{AtomicU64, Ordering},
@@ -13,9 +14,9 @@ use zephium_core::{
     ports::{engine::*, store::Store},
     zoom,
 };
-pub use zephium_engine::page_reader::{PagePassage, PageRole};
+pub use zephium_engine::page_reader::{PageKind, PagePassage, PageRole};
 use zephium_engine::{
-    page_reader::{self, PageKind, PageReadFailure},
+    page_reader::{self, PageReadFailure},
     WebviewEngine,
 };
 use zephium_store::SqliteStore;
@@ -28,12 +29,20 @@ pub enum PageAsk {
         scroll: bool,
         epoch: u64,
     },
+    /// Goes to words that stood in this page before and marks them, once
+    /// they are there; says nothing when they aren't.
+    Spot {
+        spot: Spot,
+        epoch: u64,
+    },
     Find {
         query: String,
         forward: bool,
     },
     EndFind,
     Zoom(u16),
+    /// One step larger, or smaller, than what was asked for last.
+    ZoomStep(bool),
     ResetZoom,
     Print,
     Save,
@@ -43,7 +52,6 @@ pub enum PageAsk {
     PictureInPicture,
     /// Only in response to a person's explicit request in the focused page.
     PasswordSuggestions,
-    Mute(bool),
 }
 #[derive(Clone, Default)]
 pub struct PageState {
@@ -56,8 +64,9 @@ pub struct PageState {
         zephium_core::certificates::CertificateProblem,
     )>,
     pub matches: Option<(u32, Option<u32>)>,
+    /// Where the present one is seen, in parts of the page's view.
+    pub found: Option<zephium_core::geometry::Rect>,
     pub zoom: Option<u16>,
-    pub requested_mute: Option<bool>,
     pub in_picture: Option<bool>,
     pub reading: Option<Reading>,
     pub error: Option<&'static str>,
@@ -69,8 +78,17 @@ pub struct PageState {
     passage_id: Option<u64>,
     pending: Option<u64>,
     zoom_request: Option<(ZoomRequestId, bool)>,
+    /// What the person asked for and the page doesn't show yet.
+    zoom_wanted: Option<u16>,
+    /// The page goes back to the size it was left at. What a site or the
+    /// setting asks for waits for its next change.
+    restored: bool,
 }
 impl PageState {
+    /// Where the next step starts. Presses come faster than the page answers.
+    fn zoom_from(&self, usual: u16) -> u16 {
+        self.zoom_wanted.or(self.zoom).unwrap_or(usual)
+    }
     pub fn needs_about(&self) -> bool {
         self.presented && self.about.is_none() && self.about_id.is_none()
     }
@@ -87,7 +105,9 @@ pub enum PassageResult {
 pub struct About {
     pub failure: Option<PageReadFailure>,
     pub marked: Option<Arc<str>>,
-    pub questions: &'static [&'static str],
+    /// There are words on it.
+    pub readable: bool,
+    pub kind: Option<PageKind>,
 }
 
 // A presentation acknowledgement can precede the reader's document handshake.
@@ -152,6 +172,64 @@ async fn read_about(
     }
 }
 
+// A page may build itself after it has loaded: ask a few times, waiting
+// longer each time. The caller bounds it and ends it with the document.
+async fn seek(engine: Weak<WebviewEngine>, id: ItemId, epoch: u64, spot: Spot) {
+    use tokio::time::{sleep, Duration};
+    let words = [spot.before, spot.text, spot.after];
+    let mut delay = Duration::from_millis(100);
+    loop {
+        if page_reader::committed_epoch(id).is_some_and(|e| e != epoch) {
+            return;
+        }
+        if page_reader::readable(id) {
+            let Some(engine) = engine.upgrade() else {
+                return;
+            };
+            let (send, found) = tokio::sync::oneshot::channel();
+            engine.page_mark_spot(id, epoch, words.clone(), move |found| {
+                let _ = send.send(found);
+            });
+            if !matches!(found.await, Ok(false)) {
+                return;
+            }
+        }
+        sleep(delay).await;
+        delay = (delay * 2).min(Duration::from_secs(1));
+    }
+}
+
+/// The front page of a repository: whose it is and its name, on a site that
+/// holds nothing else.
+fn is_repository(path: &str) -> bool {
+    repository(path).is_some()
+}
+
+/// The repository whose first page this is, as `owner/name`.
+pub fn repository(url: &str) -> Option<&str> {
+    let path = url.split(['?', '#']).next()?;
+    let sites = [
+        "https://github.com/",
+        "https://gitlab.com/",
+        "https://codeberg.org/",
+    ];
+    let rest = sites.iter().find_map(|site| path.strip_prefix(site));
+    let own = [
+        "about",
+        "features",
+        "marketplace",
+        "orgs",
+        "settings",
+        "topics",
+        "explore",
+    ];
+    let rest = rest?.trim_end_matches('/');
+    let mut parts = rest.split('/');
+    let whose = parts.next().unwrap_or_default();
+    let names = parts.next().is_some_and(|name| !name.is_empty());
+    (names && parts.next().is_none() && !own.contains(&whose)).then_some(rest)
+}
+
 fn inferred_kind(url: &str, parts: &[PagePassage]) -> Option<PageKind> {
     use page_reader::PageFieldKind;
     use PageKind::*;
@@ -189,7 +267,7 @@ fn inferred_kind(url: &str, parts: &[PagePassage]) -> Option<PageKind> {
         Some(Video)
     } else if path.contains("://mail.") || path.contains("/mail/") {
         Some(Mail)
-    } else if path.contains("/blob/") || path.contains("/tree/") {
+    } else if path.contains("/blob/") || path.contains("/tree/") || is_repository(path) {
         Some(Repository)
     } else if fields >= 2 {
         Some(Form)
@@ -198,71 +276,55 @@ fn inferred_kind(url: &str, parts: &[PagePassage]) -> Option<PageKind> {
     }
 }
 
+/// What a person may well want of a page of this kind, as they would say it.
+/// Nothing where only something could be said that fits every page.
+pub fn questions(kind: Option<PageKind>) -> &'static [&'static str] {
+    use PageKind::*;
+    match kind {
+        Some(Product) => &[
+            "Is it any good?",
+            "Where is it cheaper?",
+            "What speaks against it?",
+        ],
+        Some(Video) => &["What is said in it?", "Write it down as notes"],
+        Some(Article) => &["What does it come down to?", "What do others say about it?"],
+        Some(Repository) => &["Explain how it works", "How do I try it?"],
+        Some(Mail) => &["What do they want from me?", "Draft a reply"],
+        Some(Form) => &[
+            "What do I need to fill this in?",
+            "What do I agree to here?",
+        ],
+        None => &[],
+    }
+}
+
+/// The same for a document.
+pub const OF_A_DOCUMENT: &[&str] = &["What does it come down to?", "What do I have to do?"];
+
+/// What an address alone says about what is there.
+pub fn kind_of(url: &str) -> Option<PageKind> {
+    inferred_kind(url, &[])
+}
+
+/// Whether this is a document and not a page.
+pub fn is_document(url: &str) -> bool {
+    let path = url.split(['?', '#']).next();
+    path.is_some_and(|p| p.to_ascii_lowercase().ends_with(".pdf"))
+}
+
 fn about(
     url: &str,
     parts: &[PagePassage],
     kind: Option<PageKind>,
     marked: Option<String>,
 ) -> About {
-    use PageKind::*;
     let marked = marked
         .filter(|q| !zephium_agentic::contains_recognized_secret(q))
         .map(Arc::from);
-    let questions: &[&str] = if marked.is_some() {
-        &[
-            "What does this passage mean?",
-            "How does it fit the rest of the page?",
-        ]
-    } else if parts.is_empty() {
-        &[]
-    } else {
-        match kind.or_else(|| inferred_kind(url, parts)) {
-            Some(Product) => &[
-                "What does it cost and what’s included?",
-                "How does it compare to alternatives?",
-                "What do buyers complain about?",
-            ],
-            Some(Video) => &[
-                "What are the key moments?",
-                "What examples does the speaker give?",
-            ],
-            Some(Mail) => &[
-                "What needs a reply?",
-                "Which dates matter?",
-                "Draft a short reply",
-            ],
-            Some(Repository) => &[
-                "How does this work?",
-                "What could go wrong?",
-                "Show a usage example",
-            ],
-            Some(Form) => &[
-                "What do I need to fill this out?",
-                "Which fields are required?",
-                "What happens when I submit?",
-            ],
-            None if parts.len() > 80
-                || url
-                    .split(['?', '#'])
-                    .next()
-                    .is_some_and(|p| p.ends_with(".pdf")) =>
-            {
-                &[
-                    "Give me a section outline",
-                    "What are the main conclusions?",
-                    "Which details are easy to miss?",
-                ]
-            }
-            Some(Article) | None => &[
-                "What’s the main point?",
-                "What evidence supports it?",
-                "What’s left unanswered?",
-            ],
-        }
-    };
     About {
         marked,
-        questions,
+        readable: !parts.is_empty(),
+        kind: kind.or_else(|| inferred_kind(url, parts)),
         failure: None,
     }
 }
@@ -340,8 +402,84 @@ pub(crate) struct Tools {
     zoom: Weak<Zoom>,
     settings: Feed<Settings>,
     about: Option<tokio::task::JoinHandle<()>>,
+    seek: Option<tokio::task::JoinHandle<()>>,
     follow: Option<tokio::task::JoinHandle<()>>,
     timeout: Option<tokio::task::JoinHandle<()>>,
+    engine: Weak<WebviewEngine>,
+    /// Where the words of this page go, until they have.
+    remembers: Option<Remembers>,
+    reads: Option<tokio::task::JoinHandle<()>>,
+}
+type Remembers = (Weak<crate::history::History>, crate::history::Visit);
+/// A page looked at for less than this was only passed.
+const LOOKED_AT: std::time::Duration = std::time::Duration::from_millis(2500);
+/// A page with less on it may still be building itself.
+const LITTLE: usize = 200;
+
+/// What a page says to somebody who reads it: no buttons, nothing written in
+/// its fields, and no line that looks like a secret.
+fn said(passages: &[PagePassage]) -> String {
+    let mut words = String::new();
+    for passage in passages {
+        let read = matches!(
+            passage.role,
+            PageRole::Heading(_)
+                | PageRole::Text
+                | PageRole::ListItem
+                | PageRole::Cell
+                | PageRole::Link { .. }
+        );
+        let text = passage.text.trim();
+        if !read || text.is_empty() || zephium_agentic::contains_recognized_secret(text) {
+            continue;
+        }
+        if words.len() + text.len() + 1 > zephium_core::words::MAX_PAGE_WORDS {
+            break;
+        }
+        words.push_str(text);
+        words.push('\n');
+    }
+    words
+}
+
+/// Reads the page once, after the person has looked at it for a while.
+async fn remember(
+    engine: Weak<WebviewEngine>,
+    id: ItemId,
+    epoch: u64,
+    url: String,
+    (history, visit): Remembers,
+) {
+    for wait in [LOOKED_AT, LOOKED_AT * 2] {
+        tokio::time::sleep(wait).await;
+        if page_reader::committed_epoch(id) != Some(epoch) {
+            return;
+        }
+        if !page_reader::readable(id) {
+            continue;
+        }
+        let Some(engine) = engine.upgrade() else {
+            return;
+        };
+        let (send, read) = tokio::sync::oneshot::channel();
+        engine.page_read(id, epoch, move |page| {
+            let _ = send.send(page);
+        });
+        drop(engine);
+        let Ok(Ok(page)) = read.await else { continue };
+        if page.epoch != epoch {
+            return;
+        }
+        let words = said(&page.passages);
+        if !words.is_empty()
+            && let Some(history) = history.upgrade()
+        {
+            let _ = history.words(visit.clone(), url.clone(), words.clone());
+        }
+        if words.len() >= LITTLE {
+            return;
+        }
+    }
 }
 impl Drop for Tools {
     fn drop(&mut self) {
@@ -359,8 +497,12 @@ impl Tools {
             zoom,
             settings,
             about: None,
+            seek: None,
             follow: None,
             timeout: None,
+            engine: Weak::new(),
+            remembers: None,
+            reads: None,
         }
     }
     pub(crate) fn feed(&self) -> PageFeed {
@@ -401,17 +543,21 @@ impl Tools {
         if let Some(task) = self.about.take() {
             task.abort();
         }
+        self.end_seek();
         if let Some(task) = self.follow.take() {
             task.abort()
         }
         if let Some(task) = self.timeout.take() {
             task.abort()
         }
+        if let Some(task) = self.reads.take() {
+            task.abort()
+        }
+        self.remembers = None;
         self.epoch = 0;
         update(&self.tx, |s| {
             *s = PageState {
                 revision: s.revision,
-                requested_mute: s.requested_mute,
                 ..Default::default()
             }
         });
@@ -426,6 +572,10 @@ impl Tools {
         if !presented && let Some(task) = self.about.take() {
             task.abort();
         }
+        if !presented {
+            self.end_seek();
+        }
+        self.read_when_looked_at(presented);
         update(&self.tx, |state| {
             state.presented = presented;
             state.about_id = None;
@@ -435,6 +585,41 @@ impl Tools {
                 state.about = None;
             }
         });
+    }
+
+    /// The words of this page are kept with this visit, and only while the
+    /// person wants pages found by them.
+    pub(crate) fn remembers(&mut self, to: Option<Remembers>) {
+        self.remembers = to;
+        let presented = self.tx.borrow().presented;
+        self.read_when_looked_at(presented);
+    }
+
+    fn read_when_looked_at(&mut self, looked_at: bool) {
+        if !looked_at {
+            if let Some(task) = self.reads.take().filter(|task| !task.is_finished()) {
+                task.abort();
+            }
+            return;
+        }
+        let wanted = self.settings.borrow().value.remembers_words();
+        if let Some(to) = self.remembers.clone().filter(|_| wanted && self.epoch != 0)
+            && self.reads.is_none()
+        {
+            self.reads = Some(tokio::spawn(remember(
+                self.engine.clone(),
+                self.item,
+                self.epoch,
+                self.url.clone(),
+                to,
+            )));
+        }
+    }
+
+    fn end_seek(&mut self) {
+        if let Some(task) = self.seek.take() {
+            task.abort();
+        }
     }
 
     pub(crate) fn document(&mut self, engine: &Arc<WebviewEngine>, epoch: u64, url: &str) {
@@ -450,6 +635,7 @@ impl Tools {
         let site = self.site.clone();
         let item = self.item;
         let engine = Arc::downgrade(engine);
+        self.engine = engine.clone();
         let tx = self.tx.clone();
         self.follow = Some(tokio::spawn(async move {
             let mut last = None;
@@ -495,6 +681,14 @@ impl Tools {
             }
         }));
     }
+    /// Puts the page back at the size it was left at. Nothing is saved.
+    pub(crate) fn restore_zoom(&mut self, engine: &WebviewEngine, percent: u16) {
+        let request = ZoomRequestId(serial());
+        if engine.zoom(self.item, zoom::scale(percent), request) == NativeDispatch::Scheduled {
+            update(&self.tx, |s| restoring(s, request, percent));
+        }
+    }
+
     pub(crate) fn ask(&mut self, engine: &Arc<WebviewEngine>, ask: PageAsk) -> Result<()> {
         if self.epoch == 0 {
             return Err(STALE);
@@ -556,6 +750,7 @@ impl Tools {
                 if self.epoch != epoch {
                     return Err(STALE);
                 }
+                self.end_seek();
                 let tx = self.tx.clone();
                 let token = serial();
                 update(&tx, |s| {
@@ -573,7 +768,8 @@ impl Tools {
                         state.passage_id = None;
                         state.passage = Some(if !found {
                             if scroll {
-                                state.error = Some("This passage is no longer on the page.");
+                                state.error =
+                                    Some("These words can’t be found on the page as it is now.");
                             }
                             PassageResult::Missing
                         } else if scroll {
@@ -585,6 +781,17 @@ impl Tools {
                     });
                 });
             }
+            PageAsk::Spot { spot, epoch } => {
+                if self.epoch != epoch {
+                    return Err(STALE);
+                }
+                self.end_seek();
+                let engine = Arc::downgrade(engine);
+                self.seek = Some(tokio::spawn(async move {
+                    let most = std::time::Duration::from_secs(8);
+                    let _ = tokio::time::timeout(most, seek(engine, id, epoch, spot)).await;
+                }));
+            }
             PageAsk::Find { query, forward } if !query.is_empty() && query.len() <= 1024 => {
                 scheduled(engine.find(
                     id,
@@ -595,28 +802,36 @@ impl Tools {
                 ))?;
                 update(&self.tx, |s| {
                     s.query = query;
-                    s.matches = None
+                    s.matches = None;
+                    s.found = None
                 });
             }
             PageAsk::EndFind => {
                 scheduled(engine.find(id, None))?;
                 update(&self.tx, |s| {
                     s.query.clear();
-                    s.matches = None
+                    s.matches = None;
+                    s.found = None
                 });
             }
-            PageAsk::Zoom(_) | PageAsk::ResetZoom => {
-                let percent = if let PageAsk::Zoom(n) = ask {
-                    n
-                } else {
-                    self.settings.borrow().value.zoom()
+            PageAsk::Zoom(_) | PageAsk::ZoomStep(_) | PageAsk::ResetZoom => {
+                let usual = self.settings.borrow().value.zoom();
+                let percent = match ask {
+                    PageAsk::Zoom(n) => n,
+                    PageAsk::ZoomStep(up) => zoom::step(self.tx.borrow().zoom_from(usual), up),
+                    _ => usual,
                 };
                 if !zoom::valid_percent(percent) {
                     return Err("Choose a zoom between 30% and 300%.");
                 }
                 let request = ZoomRequestId(serial());
                 scheduled(engine.zoom(id, zoom::scale(percent), request))?;
-                update(&self.tx, |s| s.zoom_request = Some((request, true)));
+                update(&self.tx, |s| {
+                    s.zoom_request = Some((request, true));
+                    s.zoom_wanted = Some(percent);
+                });
+                // The page may go on to another address before it is there.
+                self.save_zoom(percent);
             }
             PageAsk::PasswordSuggestions => crate::credentials::suggestions(engine, id, &self.url)?,
             PageAsk::Print => scheduled(engine.print(id))?,
@@ -624,10 +839,6 @@ impl Tools {
             PageAsk::PictureInPicture => {
                 scheduled(engine.watch_media(id))?;
                 scheduled(engine.media_action(id, MediaAction::PictureInPicture))?
-            }
-            PageAsk::Mute(muted) => {
-                scheduled(engine.set_muted(id, muted))?;
-                update(&self.tx, |s| s.requested_mute = Some(muted));
             }
             PageAsk::Source | PageAsk::Reader => {
                 if self.tx.borrow().pending.is_some() {
@@ -687,8 +898,7 @@ impl Tools {
             // A slow document can finish after the initial bounded read.
             LoadingChanged { loading: false, .. }
                 if self.tx.borrow().about.as_ref().is_some_and(|a| {
-                    a.questions.is_empty()
-                        && matches!(a.failure, None | Some(PageReadFailure::NotReady))
+                    !a.readable && matches!(a.failure, None | Some(PageReadFailure::NotReady))
                 }) =>
             {
                 update(&self.tx, |state| state.about = None);
@@ -708,10 +918,12 @@ impl Tools {
                 query,
                 matches,
                 active,
+                at,
                 ..
-            } if self.tx.borrow().query == *query => {
-                update(&self.tx, |s| s.matches = Some((*matches, *active)))
-            }
+            } if self.tx.borrow().query == *query => update(&self.tx, |s| {
+                s.matches = Some((*matches, *active));
+                s.found = *at
+            }),
             MediaChanged { media, .. } => update(&self.tx, |s| {
                 s.in_picture = media.as_ref().map(|m| m.in_pip)
             }),
@@ -749,12 +961,14 @@ fn follow_zoom(
     last: &mut Option<u16>,
     percent: u16,
 ) -> Option<ZoomRequestId> {
+    let first = last.is_none();
     if last.replace(percent) == Some(percent) {
         return None;
     }
     let request = ZoomRequestId(serial());
     tx.send_if_modified(|state| {
         if state.epoch != epoch
+            || (first && state.restored)
             || state.zoom_request.is_some_and(|(_, manual)| manual)
             || (state.zoom_request.is_none() && state.zoom == Some(percent))
         {
@@ -766,6 +980,12 @@ fn follow_zoom(
         true
     })
     .then_some(request)
+}
+
+fn restoring(state: &mut PageState, request: ZoomRequestId, percent: u16) {
+    state.zoom_request = Some((request, false));
+    state.zoom_wanted = Some(percent);
+    state.restored = true;
 }
 
 fn finish_zoom(tx: &Sender, request: ZoomRequestId, scale: f64, succeeded: bool) -> Option<u16> {
@@ -780,6 +1000,7 @@ fn finish_zoom(tx: &Sender, request: ZoomRequestId, scale: f64, succeeded: bool)
         let state = Arc::make_mut(state);
         state.revision += 1;
         state.zoom_request = None;
+        state.zoom_wanted = None;
         let percent = zoom::percent(scale);
         state.zoom = Some(percent);
         if succeeded {
@@ -875,4 +1096,41 @@ fn following_zoom_respects_navigation_and_manual_changes() {
     assert_eq!(follow_zoom(&tx, 8, &mut None, 100), None);
     assert_eq!(finish_zoom(&tx, manual, 1.25, true), Some(125));
     assert_eq!(tx.borrow().zoom, Some(125));
+}
+
+#[test]
+fn quick_zoom_steps_go_on_from_what_was_asked() {
+    let mut state = PageState::default();
+    assert_eq!(state.zoom_from(110), 110);
+    state.zoom = Some(100);
+    let mut steps = vec![];
+    for _ in 0..3 {
+        let next = zoom::step(state.zoom_from(110), true);
+        state.zoom_wanted = Some(next);
+        steps.push(next);
+    }
+    assert_eq!(steps, [110, 125, 150]);
+    let request = ZoomRequestId(serial());
+    state.zoom_request = Some((request, true));
+    let (tx, _) = watch::channel(Arc::new(state));
+    // The page holds less than was asked for: the next step starts there.
+    finish_zoom(&tx, request, 1.25, false);
+    assert_eq!(tx.borrow().zoom_from(110), 125);
+}
+
+#[test]
+fn a_restored_zoom_is_told_and_neither_saved_nor_undone() {
+    let (tx, _) = watch::channel(Arc::new(PageState {
+        epoch: 8,
+        ..Default::default()
+    }));
+    let request = ZoomRequestId(serial());
+    update(&tx, |s| restoring(s, request, 150));
+    let mut last = None;
+    // Before it settles and after it, what the setting already asks for waits.
+    assert_eq!(follow_zoom(&tx, 8, &mut last, 100), None);
+    assert_eq!(finish_zoom(&tx, request, 1.5, true), None);
+    assert_eq!(tx.borrow().zoom, Some(150));
+    assert_eq!(follow_zoom(&tx, 8, &mut None, 100), None);
+    assert!(follow_zoom(&tx, 8, &mut last, 125).is_some());
 }
