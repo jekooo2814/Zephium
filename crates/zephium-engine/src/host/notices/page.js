@@ -39,7 +39,12 @@
                 setTimeout(() => { if (settle) decide("denied"); }, 130000);
             }
             const result = pending ?? Promise.resolve(permission);
-            if (typeof callback === "function") result.then(callback);
+            if (typeof callback === "function") {
+                result.then(value => {
+                    try { callback(value); }
+                    catch (error) { reportError(error); }
+                });
+            }
             return result;
         }
         constructor(title, options = {}) {

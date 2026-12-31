@@ -40,6 +40,21 @@ function documentWith(secure, topFrame = true) {
     assert.deepEqual(sent, [["ask"]]);
 }
 
+// Permission callbacks return void. Exceptions are reported to the page.
+{
+    const {env} = documentWith(true);
+    env.__zephiumNoticeResult(0, "denied");
+    const errors = [];
+    env.reportError = error => errors.push(error);
+    let adopted = false;
+    await env.Notification.requestPermission(() => ({then() { adopted = true; }}));
+    await Promise.resolve();
+    assert.equal(adopted, false);
+    const failure = new Error("callback failed");
+    assert.equal(await env.Notification.requestPermission(() => { throw failure; }), "denied");
+    assert.deepEqual(errors, [failure]);
+}
+
 assert.equal(documentWith(false).env.Notification, undefined);
 assert.equal(documentWith(true, false).env.Notification, undefined);
 const {env, sent} = documentWith(true);
