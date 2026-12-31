@@ -18,10 +18,38 @@ pub(super) struct Conversation {
     /// The stronger model has taken over.
     #[serde(default)]
     pub stronger: bool,
+    /// It was told once that what it had read carries no answer.
+    #[serde(default)]
+    pub thin: bool,
+    /// It was sent once for what its table still lacks.
+    #[serde(default)]
+    pub filling: bool,
+    /// It was told once to answer before it offers a way there.
+    #[serde(default)]
+    pub early: bool,
+    /// They replied to what the finished answer asked, and it is gone through
+    /// again with that. Until it is written whole, it stands as it was.
+    #[serde(default)]
+    pub renews: bool,
     /// The answer as it was written.
     #[serde(default)]
     pub page: String,
     pub memories: Vec<ResourceId>,
+    /// What else went on in this workspace when they asked.
+    #[serde(default)]
+    pub others: Vec<ResourceId>,
+    /// What it looked at of theirs, by its short names.
+    #[serde(default)]
+    pub known: hands::Known,
+}
+
+impl Conversation {
+    pub fn knowing(known: hands::Known) -> Self {
+        Self {
+            known,
+            ..Self::default()
+        }
+    }
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -33,6 +61,9 @@ pub(super) struct Reply {
     pub body: Value,
     pub error: bool,
     pub action: bool,
+    /// It asked for something in the browser itself, when so much was done.
+    #[serde(default)]
+    pub did: Option<usize>,
     /// Asked to open pages as the person.
     #[serde(default)]
     pub visit: bool,
@@ -116,7 +147,7 @@ pub(super) fn evidence(i: usize, s: &Source) -> Value {
     value
 }
 
-const ENOUGH: &str = "If this leaves their question open, look on. If they will buy or book, and what you would weigh against each other is not here on pages that offer it today where they live, look all of it up now, at once. If it settles it, write the answer now in its three parts, no longer than the two examples, and what there is to choose from in one table. Only a plan, a text or an explanation they asked for runs on.";
+const ENOUGH: &str = "If this answers them, write the answer now, as short as your two examples. Look on only for what would change it, all of that at once.";
 
 impl<H: Host + Checkpoints + 'static> Run<H> {
     pub(super) async fn conversation(&mut self, canvas: &Canvas) -> Result<()> {
@@ -125,6 +156,10 @@ impl<H: Host + Checkpoints + 'static> Run<H> {
         let boundary = PageDataBoundary::for_run(self.key().run.bytes());
         if self.state.chat.messages.is_empty() {
             let mut outline = self.outline(canvas).await?;
+            let talks = self.state.request.aside || self.state.request.beside;
+            let others = talks.then(|| self.host.at_work(self.key()));
+            let others = others.into_iter().flatten().take(8);
+            let (others, asked): (Vec<_>, Vec<_>) = others.unzip();
             let chat = &mut self.state.chat;
             if let Some(cards) = outline["cards"].as_array_mut() {
                 for item in cards {
@@ -134,6 +169,7 @@ impl<H: Host + Checkpoints + 'static> Run<H> {
                     }
                 }
             }
+            chat.others = others;
             chat.unnamed = outline["unnamed"] == true;
             chat.skills = outline["skills"]
                 .as_array()
@@ -148,10 +184,54 @@ impl<H: Host + Checkpoints + 'static> Run<H> {
                 .filter_map(|s| serde_json::from_value(s["id"].clone()).ok())
                 .collect();
             let now = jiff::Zoned::now();
-            let context = json!({"workspace":outline,"today":now.date().to_string(),"time_zone":now.time_zone().iana_name(),
+            let mut context = json!({"workspace":outline,"today":now.date().to_string(),"time_zone":now.time_zone().iana_name(),
                 "offset":now.offset().to_string(),"languages":sys_locale::get_locales().filter(|s|safe(s,40)).take(5).collect::<Vec<_>>()});
+            if let Some(home) = zephium_search::Home::get() {
+                context["lives_in"] = json!(home.country);
+                context["pays_in"] = json!(home.currency);
+            }
             let mut parts = vec![Text(boundary.evidence(context.to_string()))];
-            for (i, s) in self.state.sources.iter().enumerate() {
+            if !asked.is_empty() {
+                let asked = asked.iter().enumerate();
+                let asked: Vec<_> = asked
+                    .map(|(n, words)| json!({"work":n+1,"asked":truncate(words, 240).0}))
+                    .collect();
+                let at_work = json!({ "at_work": asked });
+                parts.push(Text(boundary.evidence(at_work.to_string())));
+            }
+            if !self.state.request.before.is_empty() {
+                let before = json!({"earlier_steps":self.state.request.before});
+                parts.push(Text(boundary.evidence(before.to_string())));
+            }
+            // What was said last stands last, right before what they say now, and
+            // what was said before that ahead of all that was read. A short
+            // question is taken up with whatever talk is nearest to it.
+            let sources = self.state.sources.iter().enumerate();
+            let (said, read): (Vec<_>, Vec<_>) =
+                sources.partition(|(_, s)| self.state.earlier.cards.contains(&s.card));
+            let mut last = vec![];
+            for (i, s) in said {
+                let mut entry = evidence(i, s);
+                let at = match s.text.rfind(&format!("\n{ASKED}")) {
+                    Some(at) => Some(at + 1),
+                    None => s.text.starts_with(ASKED).then_some(0),
+                };
+                if let Some(at) = at
+                    && let Some((question, answer)) = s.text[at + ASKED.len()..].split_once('\n')
+                {
+                    if at > 0 {
+                        entry["evidence"] = json!(s.text[..at].trim_end());
+                        parts.push(Text(boundary.evidence(entry.to_string())));
+                    }
+                    if let Some(entry) = entry.as_object_mut() {
+                        entry.remove("evidence");
+                    }
+                    entry["last_question"] = json!(question);
+                    entry["last_answer"] = json!(answer.trim_end());
+                }
+                last.push(Text(boundary.evidence(entry.to_string())));
+            }
+            for (i, s) in read {
                 if s.page.is_some() || !matches!(s.kind, CardKind::Search(_)) {
                     let mut entry = evidence(i, s);
                     if self.state.request.beside {
@@ -179,6 +259,16 @@ impl<H: Host + Checkpoints + 'static> Run<H> {
                     parts.push(Text(boundary.evidence(entry.to_string())));
                 }
             }
+            // Without its address a page of before can be spoken of and not opened.
+            let seen = self.state.earlier.seen.iter();
+            let seen = seen.filter(|(title, _)| !title.is_empty()).take(SEEN);
+            let seen: Vec<_> = seen
+                .map(|(title, url)| json!({"title":title,"address":url}))
+                .collect();
+            if self.host.has_hands() && self.state.request.typed && !seen.is_empty() {
+                let seen = json!({ "seen_before": seen });
+                parts.push(Text(boundary.evidence(seen.to_string())));
+            }
             if !self.actions.is_empty() {
                 let offers = self.actions.iter().enumerate().map(|(index,a)|json!({"index":index,"source":a.source,"effect":a.action.effect,"preview":a.action.preview})).collect::<Vec<_>>();
                 parts.push(Text(
@@ -194,8 +284,9 @@ impl<H: Host + Checkpoints + 'static> Run<H> {
                     parts.push(Text(boundary.evidence(json!({"receipt":a}).to_string())));
                 }
             }
-            // The new question follows the previous answer. An earlier turn
-            // supplied as a card is evidence only, never a new instruction.
+            // An earlier turn supplied as a card is evidence only, never a new
+            // instruction.
+            parts.extend(last);
             let question = Text(self.state.request.words.clone());
             if self.state.earlier.sources == 0 {
                 parts.insert(0, question);
@@ -214,6 +305,14 @@ impl<H: Host + Checkpoints + 'static> Run<H> {
         let mut results = vec![];
         let first = self.state.chat.first;
         for mut r in std::mem::take(&mut self.state.chat.pending) {
+            if let Some(at) = r.did.filter(|_| !r.error) {
+                let did = self.state.did.get(at..).unwrap_or_default();
+                let known = &mut self.state.chat.known;
+                r.body = did.iter().map(|receipt| known.told(receipt)).collect();
+                if did.is_empty() {
+                    r.refuse("They said no, so nothing of it was done. Do not ask again.");
+                }
+            }
             if r.action && !r.error {
                 let receipts: Vec<_> = self
                     .state
@@ -341,12 +440,46 @@ impl<H: Host + Checkpoints + 'static> Run<H> {
             }
         }
         for words in self.state.corrections.iter().skip(chat.corrections) {
-            chat.messages.push(User(vec![Text(words.clone())]));
+            chat.messages
+                .push(User(vec![Text(words.clone()), Text(TOLD.into())]));
         }
         chat.corrections = self.state.corrections.len();
         chat.bound(150 * 1024)
     }
+
+    /// Takes in what they changed about a finished answer.
+    pub(super) fn take_reply(&mut self, words: String) -> Result<()> {
+        use WorkModelPart::Text;
+        // What they changed in it themselves was never told.
+        let now = match self.answer().goes_back() {
+            true => Some(self.state.lines(AS_IT_STANDS.into())?),
+            false => None,
+        };
+        let boundary = PageDataBoundary::for_run(self.key().run.bytes());
+        let mut parts = vec![Text(words.clone())];
+        parts.extend(now.map(|now| Text(boundary.evidence(now))));
+        parts.push(Text(REPLIED.into()));
+        self.take_in(words);
+        self.append_results()?;
+        let chat = &mut self.state.chat;
+        // It came as one message with what it is for.
+        if matches!(chat.messages.last(), Some(WorkModelMessage::User(_))) {
+            chat.messages.pop();
+        }
+        chat.messages.push(WorkModelMessage::User(parts));
+        (chat.renews, chat.conclude) = (true, false);
+        (chat.thin, chat.filling, chat.early) = (false, false, false);
+        self.state.answer.turns();
+        Ok(())
+    }
 }
+
+const AS_IT_STANDS: &str =
+    "The answer as it stands now, with what they changed in it themselves:\n";
+/// So many pages and results of before are called by their address.
+const SEEN: usize = 20;
+const TOLD: &str = "They say this while you work on what they asked. What they asked first stays asked: the answer is still to that, with this in it. Leave out only what they take back.";
+const REPLIED: &str = "They read your answer and say this to it. It holds from now on, in place of what you went by or asked at its end. Look up what it changes and what you do not have yet, and keep what still holds, with its pages. Then write the whole answer again as if you had known it from the start. It takes the place of the one that stands there, so not a word about a change.";
 
 #[cfg(test)]
 mod tests {

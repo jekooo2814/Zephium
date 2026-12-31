@@ -34,6 +34,7 @@ pub mod workflow;
 pub use dispatch::release_main_thread_host;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 pub use dispatch::stage_screen_bounds;
+mod capture;
 #[cfg(target_os = "macos")]
 pub(crate) mod download_files;
 #[cfg(target_os = "windows")]
@@ -69,7 +70,7 @@ mod page_permissions;
     any(target_os = "macos", target_os = "windows")
 ))]
 pub(crate) mod page_reader;
-mod permits;
+pub(crate) mod permits;
 mod popup_sites;
 mod profiles;
 mod resources;
@@ -81,6 +82,10 @@ mod scriptlets;
 #[path = "scriptlets_windows.rs"]
 mod scriptlets;
 mod scripts;
+#[cfg(any(target_os = "macos", windows))]
+mod scroll;
+#[cfg(all(test, windows))]
+pub(crate) const DISCARD_BOOTSTRAP: &str = scripts::DISCARD_SAFETY_BOOTSTRAP_JS;
 mod site_permissions;
 mod stages;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -138,7 +143,7 @@ pub(crate) use dispatch::{
     best_effort_with, install, shutdown, try_with, try_with_close, try_with_profile_erasure,
 };
 #[cfg(windows)]
-pub(crate) use dispatch::{register_surface, surface_busy};
+pub(crate) use dispatch::{private_browser, register_surface, running_downloads, surface_busy};
 #[cfg(all(unix, not(target_os = "macos")))]
 pub(crate) use profiles::release_linux_erasure_obligations;
 #[cfg(target_os = "macos")]
@@ -154,6 +159,8 @@ use permits::{EventPermit, Sink};
 use profiles::ProfilePersistenceClass;
 pub(crate) use resources::NativeResourceLease;
 use resources::NativeResourceLedger;
+#[cfg(target_os = "macos")]
+pub(crate) use scriptlets::{prepare_private_scriptlets, remove_child};
 
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
@@ -227,6 +234,8 @@ struct ObservedView {
     // Which icon watch of this view's document is current; an older watch's
     // reports are ignored.
     favicon_watch: Cell<u64>,
+    #[cfg(any(target_os = "macos", windows))]
+    position_read: Cell<bool>,
     restore_cover: Option<(
         NavigationEpoch,
         zephium_core::ports::engine::TabRestoreCover,
@@ -237,6 +246,7 @@ struct ObservedView {
     insecure_autofill: Cell<Option<crate::navigation_epoch::NavigationEpoch>>,
     // The media watch's generation, and whether it is running.
     media_watch: Cell<(u64, bool)>,
+    tracks: Rc<capture::Tracks>,
     replay_safety: Rc<discard::ReplaySafety>,
     discard_probe_lease: std::cell::RefCell<Option<discard::ProbeLease>>,
     #[cfg(target_os = "macos")]
@@ -338,8 +348,8 @@ struct ObservedView {
     notices: Option<notices::Slot>,
     #[cfg(any(target_os = "macos", windows))]
     store_button: store_button::StoreButtonSlot,
-    #[cfg(target_os = "macos")]
-    sign_in: Option<crate::platform::macos::sign_in::SignInForms>,
+    #[cfg(any(target_os = "macos", windows))]
+    sign_in: Option<crate::platform::imp::sign_in::SignInForms>,
     // Before `view`: the Ask panel's reader removes its scripts and
     // handlers from the view's controller while the view lives.
     #[cfg(all(
@@ -436,6 +446,8 @@ impl Drop for ObservedView {
         }
         self.event_permit.revoke();
         self.navigation.revoke();
+        #[cfg(windows)]
+        self.tracks.pending.clear();
         #[cfg(target_os = "windows")]
         self.results_capture.take();
         #[cfg(target_os = "macos")]
@@ -481,6 +493,7 @@ impl ObservedView {
         use wry::WebViewExtWindows;
         self.event_permit.revoke();
         self.navigation.revoke();
+        self.tracks.pending.clear();
         let policy_cleanup_failed = self
             .content_policy_registration
             .take()
@@ -862,6 +875,14 @@ pub(crate) struct EngineHost {
     // while this marker exists.
     #[cfg(target_os = "windows")]
     construction_unproven: HashSet<ProfileId>,
+    #[cfg(windows)]
+    failed_starts: HashMap<
+        ProfileId,
+        (
+            Rc<crate::platform::imp::StartingBrowser>,
+            ICoreWebView2Environment,
+        ),
+    >,
     // Unexpected or partially captured groups remain retained even though
     // their missing Environment5 proof makes erasure/shutdown fail closed.
     #[cfg(target_os = "windows")]
@@ -883,6 +904,8 @@ pub(crate) struct EngineHost {
     erasure_tombstones: HashSet<ProfileId>,
     erasure_attempts: HashMap<ProfileId, Arc<std::sync::atomic::AtomicBool>>,
     sink: Sink,
+    // Dropped after the native controllers and their environments.
+    shared_stores: std::sync::Arc<std::sync::OnceLock<crate::SharedStores>>,
 }
 
 #[cfg(test)]
@@ -894,4 +917,4 @@ pub(crate) mod anonymous_session_probe;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 mod tab_preview;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
-pub use tab_preview::{ResultsFrame, ResultsRegion};
+pub use tab_preview::{PagePicture, ResultsFrame, ResultsRegion};

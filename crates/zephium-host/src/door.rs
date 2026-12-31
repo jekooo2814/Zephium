@@ -115,7 +115,8 @@ pub(crate) fn window(id: WindowId, frame: &Frame, ask: &Ask, clear: Option<Field
         Ask::History(_) | Ask::Bookmarks(_) | Ask::Bring(_) => true,
         // Only the import itself hands over profiles.
         Ask::Profiles(ask) => !matches!(ask, crate::profiles::ProfileAsk::Publish(_)),
-        Ask::Memory(ask) => ask.0 == c.scope,
+        Ask::Memory(crate::memory::MemoryAsk::Read(scope)) => *scope == c.scope,
+        Ask::Memory(_) => true,
         Ask::Run(RunAsk::Workflow(crate::cards::schedules::WorkflowAsk::Start(w))) => {
             frame.attention.workflows.get(&w.id) == Some(w.as_ref())
         }
@@ -129,16 +130,21 @@ pub(crate) fn window(id: WindowId, frame: &Frame, ask: &Ask, clear: Option<Field
                     .iter()
                     .all(|id| frame.attention.workflows.contains_key(id))
         }
+        Ask::Run(RunAsk::Answer(card, url, _)) => {
+            c.bindings.pages.contains(card) && page_reader::public_target(url)
+        }
         Ask::Run(cmd) => cmd.key().is_none_or(|k| {
             k.scope() == c.scope
                 && c.run_cards
                     .values()
                     .any(|v| v.kind == CardKind::AgentSession(k.run))
-                && frame.attention.tasks.get(&k.run).is_some_and(|(t, _)| {
-                    t.run
-                        && matches!(t.context.owner, Owner::Agent | Owner::OutsideAgent(_))
-                        && t.context.workspace == c.scope.workspace
-                })
+                // What is said in the chat is no work and stands in no list of it.
+                && (c.talks.contains(&k.run)
+                    || frame.attention.tasks.get(&k.run).is_some_and(|(t, _)| {
+                        t.run
+                            && matches!(t.context.owner, Owner::Agent | Owner::OutsideAgent(_))
+                            && t.context.workspace == c.scope.workspace
+                    }))
         }),
         Ask::Edit(Intent::Open {
             origin: Origin::Card(id),
@@ -177,6 +183,21 @@ pub(crate) fn window(id: WindowId, frame: &Frame, ask: &Ask, clear: Option<Field
         }
         Ask::Position(page, ..) => c.positions.values().any(|v| v.0 == *page),
         Ask::Place(moves) => moves.len() <= MAX_SELECTION && moves.iter().all(|(id, _)| has(id)),
+        Ask::Grow(id, _) => has(id),
+        // Only from workspaces this window shows in its own space.
+        Ask::TakeIn(cards, name) => {
+            !cards.is_empty()
+                && cards.len() <= MAX_SELECTION
+                && zephium_core::product::text(name, 1024)
+                && cards.iter().all(|(from, _)| {
+                    *from != c.workspace.id
+                        && frame.places.active.iter().any(|w| {
+                            w.id == *from
+                                && w.space == frame.places.space
+                                && w.space == c.scope.space
+                        })
+                })
+        }
         Ask::Background(url) => zephium_core::navigation::is_allowed_str(url),
         Ask::Reopen(id, rev) => c.closed.iter().any(|p| (p.card, p.revision) == (*id, *rev)),
         Ask::BringBack(cards) => cards.len() <= MAX_SELECTION,
@@ -208,6 +229,9 @@ pub(crate) fn window(id: WindowId, frame: &Frame, ask: &Ask, clear: Option<Field
             .as_ref()
             .is_some_and(|(s, r, _)| s == id && r == rev),
         Ask::Today(s) => frame.places.spaces.iter().any(|space| space.id == *s),
+        Ask::Document(_, _, replace) => {
+            replace.is_none_or(|id| frame.canvas.documents.contains_key(&id))
+        }
         Ask::Remember(_) | Ask::Undo | Ask::External(_) | Ask::NewSpace(_) | Ask::Media(..) => true,
     };
     window_scope(id, frame.window, in_scope)
@@ -321,7 +345,7 @@ pub(crate) struct Offered {
     pub issued: Instant,
     pub effect: Effect,
     pub approved: bool,
-    pub cancel: Option<watch::Receiver<bool>>,
+    pub cancel: watch::Receiver<bool>,
 }
 
 impl Native {
@@ -368,9 +392,8 @@ impl Native {
         }
         let pages = self.pages.clone();
         let valid = move || {
-            cancel
-                .as_ref()
-                .is_none_or(|c| !*c.borrow() && c.has_changed().is_ok())
+            !*cancel.borrow()
+                && cancel.has_changed().is_ok()
                 && pages.current(
                     key.scope(),
                     card,
@@ -386,6 +409,80 @@ impl Native {
         if read.epoch() != page.epoch || !valid() || !read.guard_action(valid) {
             return Err(RunError::Stale);
         }
+        self.act(page, read, proposal).await
+    }
+
+    /// A plain refusal of cookies on a page that a run opened for itself, that
+    /// nobody sees and that is gone once it was read. Nothing else is pressed
+    /// there, and nothing any more once `there` is dropped.
+    pub(crate) async fn unseen(
+        &self,
+        key: Key,
+        tab: zephium_core::ids::ItemId,
+        there: watch::Receiver<bool>,
+        read: &PageRead,
+        refusal: steps::PlannedStep,
+    ) -> Result<(), RunError> {
+        let harmless = matches!(refusal.resolved.effect, StepEffect::Read);
+        let allowed = Profile::admit(
+            Caller::Agent(key),
+            &authority::Ask::Act {
+                owner: key.run,
+                effect: Effect::Local,
+                approved: false,
+            },
+        ) == Decision::Allowed;
+        let epoch = read.epoch();
+        let valid = move || there.has_changed().is_ok() && page_reader::same_document(tab, epoch);
+        if !harmless || !allowed {
+            return Err(RunError::Invalid);
+        }
+        if !valid() || !read.guard_action(valid) {
+            return Err(RunError::Stale);
+        }
+        let page = Page {
+            item: tab,
+            epoch,
+            serial: 0,
+            anonymous: true,
+        };
+        self.act(page, read, refusal.proposal).await
+    }
+
+    /// What the person pressed for themselves, on the page before them. It
+    /// only ever drafts.
+    pub(crate) async fn person(
+        &self,
+        scope: Scope,
+        card: CardId,
+        page: Page,
+        url: String,
+        read: &PageRead,
+        proposal: SemanticActionProposal,
+    ) -> Result<(), RunError> {
+        let (pages, issued) = (self.pages.clone(), Instant::now());
+        let valid = move || {
+            pages.current(
+                scope,
+                card,
+                None,
+                page,
+                issued.elapsed(),
+                page_reader::matches_document(page.item, page.epoch, &url),
+            )
+        };
+        if read.epoch() != page.epoch || !valid() || !read.guard_action(valid) {
+            return Err(RunError::Missing);
+        }
+        self.act(page, read, proposal).await
+    }
+
+    async fn act(
+        &self,
+        page: Page,
+        read: &PageRead,
+        proposal: SemanticActionProposal,
+    ) -> Result<(), RunError> {
         let (tx, rx) = oneshot::channel();
         self.actions
             .page_act(page.item, page.epoch, read.id(), proposal, move |r| {

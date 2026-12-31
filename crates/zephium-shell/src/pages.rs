@@ -33,12 +33,26 @@ pub struct Live {
     pub radius: f32,
     /// Only the corners at its foot are round: it lies under a bar.
     pub foot: bool,
+    /// A page opened for use, including full screen. Board previews never qualify.
+    pub opened: bool,
     pub scale: f32,
     /// Set while the page moves: how large it is laid out if it isn't yet.
     pub laid: Option<Size<Pixels>>,
     pub order: i32,
     /// Set while another page moves over it.
     pub under: Option<Under>,
+}
+
+fn capture_target(opened: bool, keyboard: bool, visible: bool) -> bool {
+    visible && (opened || keyboard)
+}
+
+#[test]
+fn only_the_live_card_with_the_keyboard_can_start_a_call() {
+    assert!(!capture_target(false, false, true));
+    assert!(capture_target(false, true, true));
+    assert!(!capture_target(false, true, false));
+    assert!(capture_target(true, false, true));
 }
 
 pub struct DownloadProgress(pub zephium_core::downloads::DownloadResponse);
@@ -90,6 +104,15 @@ pub struct Surfaces {
     focus_on_show: Option<FocusOnShow>,
     #[cfg(test)]
     stand_ins: HashMap<CardId, (FocusHandle, Rect, f64)>,
+    /// The presses passed on to stand-ins.
+    #[cfg(test)]
+    pub(crate) tapped: Vec<(CardId, f32, f32)>,
+    #[cfg(test)]
+    pub(crate) passages: RefCell<Vec<(CardId, String, bool, u64)>>,
+    #[cfg(test)]
+    pub(crate) navigated: RefCell<Vec<CardId>>,
+    #[cfg(test)]
+    pub(crate) page_feed: Option<(CardId, zephium_host::page_tools::PageFeed)>,
     pub(crate) drawn: Arc<zephium_host::contract::PagesView>,
     shell: Option<gpui::WeakEntity<crate::Shell>>,
     #[cfg(all(debug_assertions, feature = "check-app"))]
@@ -241,6 +264,9 @@ impl Surfaces {
     pub fn search_pictures(&self) -> Option<zephium_search::Pictures> {
         self.main.as_ref()?.borrow().search_pictures()
     }
+    pub fn page_check(&self) -> Option<zephium_host::cards::PageCheck> {
+        self.main.as_ref()?.borrow().page_check()
+    }
     pub fn downloads(
         &self,
         call: zephium_core::downloads::DownloadCall,
@@ -250,13 +276,18 @@ impl Surfaces {
             .as_ref()
             .is_some_and(|m| m.borrow().downloads(call, done))
     }
-    pub fn always(&mut self, link: &Link, ticket: Ticket) -> Option<zephium_host::contract::Asked> {
+    pub fn remember_permission(
+        &mut self,
+        link: &Link,
+        ticket: Ticket,
+        allow: bool,
+    ) -> Option<zephium_host::contract::Asked> {
         #[cfg(all(debug_assertions, feature = "check-app"))]
         if std::env::args_os().any(|a| a == "--check-app") {
             self.answer(link, ticket, Answer::Deny);
             return None;
         }
-        link.always(&mut self.main.as_ref()?.borrow_mut(), ticket)
+        link.remember_permission(&mut self.main.as_ref()?.borrow_mut(), ticket, allow)
     }
     pub fn answer(&mut self, link: &Link, ticket: Ticket, answer: Answer) -> bool {
         let Some(main) = &self.main else { return false };
@@ -298,6 +329,7 @@ impl Surfaces {
         }
     }
     pub fn hard_reload(&mut self, id: CardId) {
+        self.requested.remove(&id);
         if let Some(m) = &self.main {
             m.borrow_mut().hard_reload(id)
         }
@@ -307,6 +339,12 @@ impl Surfaces {
         if let Some(m) = &self.main {
             m.borrow_mut().reload(id)
         }
+    }
+    /// Whether the page could be turned silent, or loud again.
+    pub fn mute(&mut self, id: CardId, muted: bool) -> bool {
+        let main = self.main.as_ref();
+        let done = zephium_core::ports::engine::NativeDispatch::Scheduled;
+        main.is_some_and(|m| m.borrow_mut().mute(id, muted) == done)
     }
     pub fn leave_screen(&self, id: CardId, request: u64) {
         if let Some(m) = &self.main {
@@ -319,6 +357,12 @@ impl Surfaces {
         }
     }
     pub fn tools(&self, id: CardId) -> Option<zephium_host::page_tools::PageFeed> {
+        #[cfg(test)]
+        if let Some((card, feed)) = &self.page_feed
+            && *card == id
+        {
+            return Some(feed.clone());
+        }
         self.main.as_ref()?.borrow().tools(id)
     }
     pub fn ask_page(
@@ -326,6 +370,17 @@ impl Surfaces {
         id: CardId,
         ask: zephium_host::page_tools::PageAsk,
     ) -> Result<(), &'static str> {
+        #[cfg(test)]
+        if let zephium_host::page_tools::PageAsk::Passage {
+            quote,
+            scroll,
+            epoch,
+        } = &ask
+        {
+            self.passages
+                .borrow_mut()
+                .push((id, quote.clone(), *scroll, *epoch));
+        }
         match &self.main {
             Some(m) => m.borrow_mut().ask_page(id, ask),
             None => Ok(()),
@@ -345,6 +400,33 @@ impl Surfaces {
     ) -> Option<tokio::sync::oneshot::Receiver<Option<String>>> {
         link.task_selection(&self.main.as_ref()?.borrow(), id)
     }
+    pub fn point_at(
+        &self,
+        link: &Link,
+        id: CardId,
+        still: bool,
+    ) -> Option<tokio::sync::oneshot::Receiver<Option<zephium_host::contract::Pointed>>> {
+        link.point_at(&self.main.as_ref()?.borrow(), id, still)
+    }
+    pub fn stop_pointing(&self, link: &Link, id: CardId) {
+        if let Some(main) = &self.main {
+            link.stop_pointing(&main.borrow(), id)
+        }
+    }
+    pub fn task_spot(
+        &self,
+        link: &Link,
+        id: CardId,
+    ) -> Option<tokio::sync::oneshot::Receiver<Option<zephium_host::spot::Spot>>> {
+        link.task_spot(&self.main.as_ref()?.borrow(), id)
+    }
+    #[cfg(windows)]
+    pub fn clear_previous_passwords(
+        &self,
+        link: &Link,
+    ) -> Option<tokio::sync::oneshot::Receiver<bool>> {
+        link.clear_previous_passwords(&self.main.as_ref()?.borrow())
+    }
     pub fn system_passwords(&self, link: &Link, id: CardId) -> Result<(), &'static str> {
         match &self.main {
             #[cfg(all(debug_assertions, feature = "check-app"))]
@@ -359,12 +441,17 @@ impl Surfaces {
         &self,
         link: &Link,
         id: CardId,
+        expected: zephium_core::ports::engine::NavigationPresentationId,
         filling: zephium_host::passwords::Filling,
     ) -> Result<tokio::sync::oneshot::Receiver<bool>, &'static str> {
         match &self.main {
-            Some(m) => link.fill_password(&mut m.borrow_mut(), id, filling),
+            Some(m) => link.fill_password(&mut m.borrow_mut(), id, expected, filling),
             None => Err("This page can’t be filled in."),
         }
+    }
+    /// The page of a card that is open in this window.
+    pub fn item(&self, id: CardId) -> Option<zephium_core::ids::ItemId> {
+        Some(self.main.as_ref()?.borrow().resident(id)?.item)
     }
     pub(crate) fn owns_item(&self, id: CardId, item: zephium_core::ids::ItemId) -> bool {
         self.main
@@ -386,11 +473,15 @@ impl Surfaces {
             .is_some_and(|(_, s)| s.has_keyboard(window, cx))
     }
     pub fn back(&mut self, id: CardId) {
+        #[cfg(test)]
+        self.navigated.get_mut().push(id);
         if let Some(m) = &self.main {
             m.borrow_mut().back(id)
         }
     }
     pub fn forward(&mut self, id: CardId) {
+        #[cfg(test)]
+        self.navigated.get_mut().push(id);
         if let Some(m) = &self.main {
             m.borrow_mut().forward(id)
         }
@@ -412,6 +503,8 @@ impl Surfaces {
         }
     }
     pub fn navigate(&self, id: CardId, url: &str) -> bool {
+        #[cfg(test)]
+        self.navigated.borrow_mut().push(id);
         self.main
             .as_ref()
             .is_some_and(|m| m.borrow_mut().navigate(id, url))
@@ -432,6 +525,10 @@ impl Surfaces {
                 .resident(id)
                 .is_some_and(|p| p.stage == stage && p.presented == Some(nav))
         })
+    }
+    /// See [`Surfaces::clear_at`].
+    pub fn clear_at(&self, id: CardId) -> Option<tokio::sync::oneshot::Receiver<Option<i32>>> {
+        self.main.as_ref()?.borrow().clear_at(id)
     }
     pub fn capture(&self, id: CardId) -> bool {
         self.main
@@ -723,6 +820,9 @@ impl Surfaces {
             if keep(id) {
                 return true;
             }
+            if let Some(main) = &self.main {
+                main.borrow_mut().cancel_document(*id);
+            }
             if let Some((stage, _)) = self.surfaces.remove(id)
                 && let Some(main) = &self.main
             {
@@ -781,7 +881,7 @@ impl Surfaces {
         {
             self.requested.extend(wanted.iter().copied());
             let prepare = move |w: &mut Window, cx: &mut App| {
-                let _ = shell.update(cx, |s, cx| s.prepare_pages(&wanted, w, cx));
+                let _ = shell.update(cx, |s, cx| s.prepare_pages(wanted, w, cx));
             };
             if self.starting.is_empty() {
                 window.on_next_frame(prepare);
@@ -857,6 +957,9 @@ impl Surfaces {
         };
         #[cfg(target_os = "macos")]
         surface.drawn_by(window.current_view());
+        // Open, a pinch zooms the page. On the canvas it zooms the canvas.
+        surface.pdf_input(main.core.pdf_input(id));
+        surface.pinch_zooms(live.foot);
         let placed = surface.place(placement, window).and_then(|_| {
             if main.covered {
                 surface.hide()
@@ -874,7 +977,12 @@ impl Surfaces {
         self.faults.remove(&id);
 
         self.starting.remove(&id);
-        main.placed_page(id, *stage);
+        let eligible = capture_target(
+            live.opened,
+            surface.has_keyboard(window, _cx),
+            !live.clip.is_empty(),
+        );
+        main.placed_page(id, *stage, eligible);
         self.frame.insert(id);
         #[cfg(all(debug_assertions, feature = "check-app"))]
         if let Some(frames) = &self.frozen {
@@ -907,8 +1015,7 @@ impl Surfaces {
             return;
         }
         self.focus_on_show.take_if(|r| {
-            !window.is_window_active()
-                || window.focused(cx) != r.prior
+            window.focused(cx) != r.prior
                 || self.faults.contains_key(&r.card)
                 || self
                     .drawn
@@ -935,6 +1042,10 @@ impl Surfaces {
                 .get(id)
                 .is_some_and(|p| p.navigation == Some(*nav))
         });
+        let mut pages = self.surfaces.values().map(|(_, page)| page);
+        if let Some(page) = pages.find(|page| page.has_keyboard(window, cx)) {
+            page.take_keyboard();
+        }
         if (refresh || !drawn.is_empty())
             && let Some(shell) = self.shell.clone()
         {
@@ -950,6 +1061,19 @@ impl Surfaces {
             });
         }
     }
+    /// Passes a press on to the page, at shares of its width and height. What
+    /// is returned sends it, and is called outside any borrow of this.
+    pub(crate) fn tap(&mut self, id: CardId, x: f32, y: f32) -> Option<Box<dyn FnOnce()>> {
+        #[cfg(test)]
+        if self.stand_ins.contains_key(&id) {
+            self.tapped.push((id, x, y));
+            return Some(Box::new(|| ()));
+        }
+        let (_, surface) = self.surfaces.get(&id)?;
+        let tap = surface.tap(x.into(), y.into())?;
+        Some(Box::new(move || tap.send()))
+    }
+
     pub fn focus(&mut self, id: CardId, window: &mut Window, cx: &mut App) {
         // Opening a page asks for this before the page is made.
         if !self.frame.contains(&id) || self.main.as_ref().is_some_and(|m| m.borrow().covered) {
@@ -1005,15 +1129,19 @@ impl Surfaces {
             return;
         };
         let id = request.card;
-        if front != Some(id)
-            || !window.is_visible()
-            || !window.is_window_active()
-            || window.focused(cx) != request.prior
-        {
+        if front != Some(id) || window.focused(cx) != request.prior {
             return;
         }
-        if request.when == When::Beside && !self.presented(id) {
-            self.focus_on_show = Some(request);
+        // Another app is in front, or the page is not there yet: it waits.
+        if !window.is_visible()
+            || !window.is_window_active()
+            || request.when == When::Beside && !self.presented(id)
+        {
+            let when = match request.when {
+                When::Beside => When::Beside,
+                When::Arrived | When::Placed => When::Placed,
+            };
+            self.focus_on_show = Some(FocusOnShow { when, ..request });
             return;
         }
         self.focus(id, window, cx);
@@ -1022,6 +1150,33 @@ impl Surfaces {
     #[cfg(target_os = "macos")]
     pub fn undo(&mut self, redo: bool) -> bool {
         undo_in_page(redo)
+    }
+
+    /// Whoever had the keyboard is not drawn any more, so `to` has it. A page
+    /// that was to have it next still is.
+    pub(crate) fn keep_keyboard(
+        &mut self,
+        front: Option<CardId>,
+        to: &FocusHandle,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let gone = window.focused(cx);
+        let covered = self.main.as_ref().is_some_and(|m| m.borrow().covered);
+        let front = front.filter(|id| self.frame.contains(id) && !covered);
+        let waits = self.focus_on_show.take().filter(|r| r.prior == gone);
+        if let Some(id) = front {
+            return self.focus(id, window, cx);
+        }
+        let mut pages = self.surfaces.values().map(|(_, page)| page);
+        match pages.find(|page| page.has_keyboard(window, cx)) {
+            Some(page) => page.blur(to, window, cx),
+            None => to.focus(window, cx),
+        }
+        self.focus_on_show = waits.map(|r| FocusOnShow {
+            prior: Some(to.clone()),
+            ..r
+        });
     }
 
     pub(crate) fn cancel_focus(&mut self, id: CardId) {

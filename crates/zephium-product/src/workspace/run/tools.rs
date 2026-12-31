@@ -1,5 +1,5 @@
 use super::*;
-use crate::workspace::evidence::same_page;
+use crate::workspace::{answer::layout, evidence::same_page};
 use zephium_core::{
     resources::{ResourceContent, ResourceDraft, WorkObjectV1},
     work::{
@@ -30,6 +30,33 @@ fn personal_address(url: &str) -> Result<url::Url> {
             && path_class(url) != WorkPathClass::Action,
     )?;
     Ok(parsed)
+}
+
+/// It came from the web, and is none of their own cards.
+fn public(source: &Source) -> bool {
+    source.page.is_some() || matches!(source.kind, CardKind::Search(_))
+}
+
+/// It names a site or a plain place in it, and has no room for more.
+fn bare_address(url: &str) -> bool {
+    personal_address(url).is_ok_and(|url| {
+        url.query().is_none()
+            && url.path().len() <= 48
+            && url.host_str().is_some_and(|host| host.len() <= 48)
+    })
+}
+
+/// The site itself, which they named by its own name. Nothing else has room
+/// for a word a page could want to have.
+fn named_alone(url: &str, words: &str) -> bool {
+    personal_address(url).is_ok_and(|parsed| {
+        let host = parsed.host_str().unwrap_or_default();
+        let bare = host.strip_prefix("www.").unwrap_or(host);
+        parsed.path() == "/"
+            && parsed.query().is_none()
+            && sites::site_of(url).as_deref() == Some(bare)
+            && sites::names_site(words, bare)
+    })
 }
 
 impl<H: Host + Checkpoints + 'static> Run<H> {
@@ -248,22 +275,7 @@ impl<H: Host + Checkpoints + 'static> Run<H> {
         ))?;
         // A missing page is not a source.
         if page.as_ref().is_some_and(|(_, title)| {
-            if access_challenge(title, &text) {
-                return true;
-            }
-            let t = title.to_lowercase();
-            [
-                "not found",
-                "404",
-                "page unavailable",
-                "access denied",
-                "just a moment",
-                "attention required",
-                "verify you are human",
-                "are you a robot",
-            ]
-            .iter()
-            .any(|w| t.contains(w))
+            access_challenge(title, &text) || !own && evidence::says_nothing(title, &text)
         }) {
             return Err(why("that page did not open; choose another".into()));
         }
@@ -295,9 +307,11 @@ impl<H: Host + Checkpoints + 'static> Run<H> {
         if let Some((url, title)) = &page
             && !own
         {
-            let line = evidence::finding(&text, &self.state.request.words);
+            // Its line follows once it was looked for.
+            let line = String::new();
             self.events
                 .push(Event::Finding(item.id, url.clone(), title.clone(), line));
+            self.work.fresh.push((item.id, source));
         }
         self.state.sources.push(Source {
             card: item.id,
@@ -318,20 +332,16 @@ impl<H: Host + Checkpoints + 'static> Run<H> {
         Ok(source)
     }
 
+    /// Takes in what they said since they asked.
+    pub(super) fn take_in(&mut self, words: String) {
+        self.state.answer.heard(&words);
+        self.events.push(Event::Heard(words.clone()));
+        self.state.corrections.push(words);
+    }
+
     pub(super) async fn command(&mut self, command: Command) -> Result<()> {
-        match command {
-            Command::Pause => {
-                self.halt();
-                self.status(TaskState::Waiting).await?;
-                self.log(Activity::Paused);
-            }
-            Command::Stop => {
-                self.halt();
-                self.give_up_waiting().await?;
-                self.close_early(false).await;
-                self.status(TaskState::Cancelled).await?;
-                self.log(Activity::Stopped);
-            }
+        match self.recv.interruption().unwrap_or(command) {
+            command @ (Command::Pause | Command::Stop) => return self.stop_run(command).await,
             Command::Correct(words) => {
                 if self.state.corrections.len() >= 16 {
                     return Err(Error::Capacity);
@@ -342,13 +352,16 @@ impl<H: Host + Checkpoints + 'static> Run<H> {
                 // is still worth having.
                 self.turn = None;
                 self.closing = false;
-                self.written = false;
+                (self.written, self.unseen) = (false, false);
+                self.state.chat.filling = false;
                 self.events.push(Event::Text(String::new()));
-                self.state.corrections.push(words);
+                self.take_in(words);
                 if self.state.status != TaskState::Running {
                     self.status(TaskState::Running).await?;
                 }
                 self.log(Activity::Corrected);
+                // What they said is theirs, whatever becomes of the run.
+                self.save().await?;
             }
             Command::Decide(id, allow) => {
                 if self
@@ -371,14 +384,43 @@ impl<H: Host + Checkpoints + 'static> Run<H> {
                     Pending::Offer(_) => {}
                     Pending::Pages(pages) if allow => self.enter(pages).await?,
                     Pending::Pages(_) => {}
+                    Pending::Here(steps) if allow => self.do_here(steps).await?,
+                    Pending::Here(_) => {}
                 }
             }
         }
         Ok(())
     }
 
-    /// A cookie wall may hide a separately verified public source.
-    pub(super) async fn covered(&mut self, id: CardId, n: Citation) -> Result<()> {
+    /// Has it done in their window, once. What came of it is kept, whatever
+    /// becomes of the run.
+    async fn do_here(&mut self, steps: Vec<hands::Step>) -> Result<()> {
+        let time = Duration::from_secs(60);
+        let many = steps.len();
+        let did = self.host.do_here(self.key(), steps);
+        let did = match tokio::time::timeout(time, did).await {
+            Ok(Ok(did)) => did,
+            // It may have been done all the same.
+            _ => vec![hands::Receipt::not(
+                "No receipt came back. Say that you cannot tell whether it was done.",
+            )],
+        };
+        for receipt in did.into_iter().take(many) {
+            if receipt.done && receipt.does == Some(hands::Do::Undo) {
+                hands::undone(&mut self.state.did, usize::MAX);
+            }
+            if self.state.did.len() < 64 {
+                self.state.did.push(receipt.clone());
+            }
+            self.events.push(Event::Did(receipt));
+        }
+        self.save().await
+    }
+
+    /// Takes a page off the canvas that is nothing to look at: a cookie wall
+    /// lies over it, or it stays empty. What was read of it elsewhere remains
+    /// a source.
+    pub(super) async fn unseen(&mut self, id: CardId, n: Citation, walled: bool) -> Result<()> {
         let scope = self.key().scope();
         let mut search = None;
         let from = card(&self.product, scope, id).await.ok().map(|c| c.origin);
@@ -420,19 +462,52 @@ impl<H: Host + Checkpoints + 'static> Run<H> {
             self.events
                 .push(Event::Result(search.id, url, Fetch::Read(n)));
         }
-        self.log(Activity::Declining);
+        if walled {
+            self.log(Activity::Declining);
+        }
         // Gone already is as good.
         let _ = self.submit(Intent::Remove(id)).await;
         Ok(())
     }
 
+    async fn stop_run(&mut self, command: Command) -> Result<()> {
+        self.halt();
+        match command {
+            // What they had stands as it was.
+            Command::Pause | Command::Stop if self.state.chat.renews => {
+                self.give_up_waiting().await?;
+                self.log(Activity::Stopped);
+                if self.state.answer.unturned() {
+                    self.state.answer.by_hand(&answer::Hand::Back)?;
+                }
+                self.state.chat.renews = false;
+                self.status(TaskState::Done).await?;
+                self.log(Activity::Finished);
+            }
+            Command::Pause => {
+                self.status(TaskState::Waiting).await?;
+                self.log(Activity::Paused);
+            }
+            Command::Stop => {
+                self.give_up_waiting().await?;
+                self.close_early(false).await;
+                self.status(TaskState::Cancelled).await?;
+                self.log(Activity::Stopped);
+            }
+            _ => return Err(Error::Invalid),
+        }
+        Ok(())
+    }
+
     /// Ends what is under way. What was found stays in the journal.
-    fn halt(&mut self) {
+    pub(super) fn halt(&mut self) {
+        self.events
+            .retain(|event| !matches!(event, Event::Permission(_)));
         self.pending = None;
         self.actions.clear();
         self.turn = None;
         self.closing = false;
-        self.work.clear();
+        self.work = flow::Work::default();
     }
 
     async fn use_action(&mut self, offer: Offer, approved: bool) -> Result<()> {
@@ -471,15 +546,32 @@ impl<H: Host + Checkpoints + 'static> Run<H> {
         self.state.dispatching = true;
         self.actions.clear();
         self.save().await?;
+        if let Some(command) = self.recv.interruption() {
+            self.state.dispatching = false;
+            self.stop_run(command).await?;
+            return Ok(None);
+        }
         let (cancel, rx) = watch::channel(false);
         let key = self.key();
         let result = {
-            let work = self.host.perform(key, job, rx);
+            let host = self.host.clone();
+            let control = self.control.clone();
+            let work = async move {
+                // A command can win the select before the first poll. Only
+                // already admitted work needs a receipt after cancellation.
+                if control.stopping() || *rx.borrow() {
+                    return Err(Error::Stale);
+                }
+                host.perform(key, job, rx).await
+            };
             tokio::pin!(work);
             tokio::select! {
                 biased;
                 cmd=self.recv.recv()=>{
                     cancel.send_replace(true);
+                    if matches!(cmd, Some(Command::Pause | Command::Stop)) {
+                        self.halt();
+                    }
                     let grace=if matches!(cmd,Some(Command::Pause)){3}else{15};
                     let status=tokio::time::timeout(Duration::from_secs(grace),work).await.unwrap_or(Err(Error::Unknown));
                     (status,cmd)
@@ -505,24 +597,18 @@ impl<H: Host + Checkpoints + 'static> Run<H> {
             }
         };
         self.state.dispatching = false;
-        if let Some(cmd) = result.1 {
+        if let Some(cmd) = self.recv.interruption().or(result.1) {
             match cmd {
-                Command::Pause => {
-                    self.pending = None;
-                    self.actions.clear();
-                    self.status(TaskState::Waiting).await?;
-                    self.log(Activity::Paused);
-                }
-                Command::Stop => {
-                    self.status(TaskState::Cancelled).await?;
-                    self.log(Activity::Stopped);
+                Command::Pause | Command::Stop => {
+                    self.stop_run(cmd).await?;
                 }
                 Command::Correct(words) => {
                     if self.state.corrections.len() >= 16 {
                         return Err(Error::Capacity);
                     }
-                    self.state.corrections.push(words);
+                    self.take_in(words);
                     self.log(Activity::Corrected);
+                    self.save().await?;
                 }
                 Command::Decide(..) => self.log(Activity::Refused),
             }
@@ -531,6 +617,7 @@ impl<H: Host + Checkpoints + 'static> Run<H> {
     }
 
     pub(super) async fn execute(&mut self, tool: Tool) -> Result<()> {
+        require(!self.control.stopping())?;
         let key = self.key();
         if matches!(
             tool,
@@ -552,6 +639,7 @@ impl<H: Host + Checkpoints + 'static> Run<H> {
                 | Tool::Learned { .. }
                 | Tool::ProposePlan { .. }
                 | Tool::ProposeWatch { .. }
+                | Tool::AskPerson { .. }
                 | Tool::NameWorkspace { .. }
                 | Tool::Workflow { .. } => return Err(Error::Invalid),
                 _ => {}
@@ -572,8 +660,12 @@ impl<H: Host + Checkpoints + 'static> Run<H> {
                         .as_ref()
                         .is_some_and(|c| self.state.can_name(c)),
                 )?;
-                self.submit(Intent::RenameWorkspace(name.clone())).await?;
-                self.state.named = Some(name);
+                // It is a name now, wherever in the sentence it stood.
+                let mut letters = name.chars();
+                let name: String = (letters.next().into_iter().flat_map(char::to_uppercase))
+                    .chain(letters)
+                    .collect();
+                self.called = Some(name);
             }
             Tool::Skill { name } => {
                 require(
@@ -716,6 +808,10 @@ impl<H: Host + Checkpoints + 'static> Run<H> {
                 }
             }
             Tool::WebSearch { query, step, pages } => {
+                let query = match zephium_search::Home::get() {
+                    Some(home) => home.leave_out(&query, &self.state.words()),
+                    None => query,
+                };
                 if self
                     .queries
                     .iter()
@@ -733,11 +829,30 @@ impl<H: Host + Checkpoints + 'static> Run<H> {
                     ));
                 }
                 require(validate_public_search_query(&query).is_ok())?;
-                if !super::query::public_query_allowed(&query, &self.state.words(), self.private())
+                if !super::query::public_query_allowed(
+                    &query,
+                    &self.state.words(),
+                    self.state.given(),
+                ) {
+                    return Err(why(
+                        "A search leaves the browser. After reading something of the person's own it may hold only one unbroken piece of their question, word for word, and not all of it. Where no such piece would find it, look no further: answer from what you have, and say what it leaves open.".into(),
+                    ));
+                }
+                let known = &self.state.chat.known;
+                let words = self.state.words();
+                let public = (self.led && known.holds()).then(|| self.public());
+                if public.is_some()
+                    && known.is_full()
+                    && !super::query::public_query_allowed(&query, &words, true)
                 {
                     return Err(why(
-                        "A search leaves the browser. After reading something of the person's own it may hold only words from their question.".into(),
+                        "A search leaves the browser. Take only one unbroken piece of their question for it.".into(),
                     ));
+                }
+                if let Err(own) = known.may_search(&query, &words, public.as_deref()) {
+                    return Err(why(format!(
+                        "A search leaves the browser, and “{own}” is theirs. Ask the same without it."
+                    )));
                 }
                 self.queries.push(query.trim().to_owned());
                 let item = self.open(Open::Search(query), None).await?;
@@ -799,6 +914,14 @@ impl<H: Host + Checkpoints + 'static> Run<H> {
             }
             Tool::Note { text, source } => {
                 require(safe(&text, 8192))?;
+                if self.private()
+                    && self.led
+                    && !hands::addresses(&text).all(|url| self.known_address(url))
+                {
+                    return Err(why(
+                        "Leave out the addresses that stood on no page you read.".into(),
+                    ));
+                }
                 let from = self.state.source(source)?.card;
                 let op = self
                     .product
@@ -832,7 +955,10 @@ impl<H: Host + Checkpoints + 'static> Run<H> {
                 if let Some(text) = self.perform(Job::Workflow(detail.workflow)).await? {
                     self.log(Activity::Workflow(id));
                     self.save().await?;
-                    if self.state.status.closed() || !safe(&text, MAX_CONTEXT_ITEM_BYTES) {
+                    if self.state.status != TaskState::Running
+                        || self.control.stopping()
+                        || !safe(&text, MAX_CONTEXT_ITEM_BYTES)
+                    {
                         return Ok(());
                     }
                     let item = self
@@ -849,7 +975,7 @@ impl<H: Host + Checkpoints + 'static> Run<H> {
                     self.log(Activity::Read(id, source));
                 }
             }
-            Tool::Use { source, index } => {
+            Tool::Use { source, index, why } => {
                 require(self.actions.get(index).is_some_and(|a| a.source == source))?;
                 let offer = self.actions.remove(index);
                 self.actions.clear();
@@ -872,6 +998,7 @@ impl<H: Host + Checkpoints + 'static> Run<H> {
                         let card = self.state.source(source)?.card;
                         let preview = offer.action.preview.clone();
                         let target = offer.action.target.clone();
+                        let cost = offer.action.cost.clone();
                         self.status(TaskState::NeedsYou).await?;
                         self.pending = Some((id, Pending::Offer(offer)));
                         self.events.push(Event::Permission(Permission {
@@ -880,20 +1007,179 @@ impl<H: Host + Checkpoints + 'static> Run<H> {
                             effect,
                             target,
                             preview,
+                            cost,
+                            why: if safe(&why, 160)
+                                && zephium_core::work::desk::desk_exact_preview(&why, 160)
+                            {
+                                why
+                            } else {
+                                String::new()
+                            },
                         }));
                         self.log(Activity::Asked(card, effect));
                     }
                 }
             }
             Tool::ProposePlan { steps } => {
-                require(steps.iter().all(|s| match s.assignment.doer {
-                    Doer::Person | Doer::Zephium => true,
-                    Doer::Workflow(id) => self.state.request.workflows.contains(&id),
-                    _ => false,
-                }))?;
-                self.product
-                    .propose(key.scope(), Proposal::Plan(steps))
-                    .await?;
+                let mut road = Road::proposed(steps, &self.state.request)?;
+                road.offer(&self.product, key.scope()).await?;
+                self.state.road = Some(road);
+            }
+            Tool::AskPerson { question, answers } => {
+                let looks = self.host.has_hands() && self.state.request.typed;
+                if looks && !self.state.chat.known.looked() {
+                    return Err(why(
+                        "They may have written that down. look_here first, in notes, tasks and pages, and ask only what that leaves open."
+                            .into(),
+                    ));
+                }
+                if !self.may_ask() {
+                    return Err(why(
+                        "Decide it yourself and say in the answer what you went by".into(),
+                    ));
+                }
+                let line = |words: &str, most| safe(words, most) && !words.contains('\n');
+                let question = question.trim().to_owned();
+                let mut said = std::collections::HashSet::new();
+                let answers: Vec<String> = answers
+                    .iter()
+                    .map(|a| a.trim().trim_end_matches('.').to_owned())
+                    .filter(|a| line(a, 80) && said.insert(a.to_lowercase()))
+                    .take(4)
+                    .collect();
+                if !line(&question, 240) || answers.len() < 2 {
+                    return Err(why("Give one short question and two to four answers".into()));
+                }
+                let asks = Asks {
+                    question,
+                    answers,
+                    said: None,
+                };
+                self.events.push(Event::Asks(asks.clone()));
+                self.state.asks = Some(asks);
+            }
+            Tool::PutOnCanvas {} => {
+                require(self.state.request.aside)?;
+                self.submit(Intent::PlaceTalk(key.run)).await?;
+                self.state.request.aside = false;
+                self.events.push(Event::Placed);
+            }
+            Tool::LookHere {
+                r#in,
+                find,
+                days,
+                read,
+            } => {
+                // So many things can be read whole at once.
+                const READ: usize = 6;
+                let known = &self.state.chat.known;
+                let read = read.iter().map(|id| match id.trim() {
+                    "this" => Ok(hands::Is::Front),
+                    id => known
+                        .is(id)
+                        .cloned()
+                        .ok_or_else(|| why(format!("There is no {id:?} in what look_here gave."))),
+                });
+                let read = read.take(READ).collect::<Result<Vec<_>>>()?;
+                require(find.len() <= 12 && find.iter().all(|word| safe(word, 200)))?;
+                require(!r#in.is_empty() || !read.is_empty())?;
+                let look = hands::Look {
+                    at: r#in,
+                    find,
+                    days,
+                    read,
+                };
+                let time = Duration::from_secs(20);
+                let shown = tokio::time::timeout(time, self.host.look_here(key, look)).await;
+                let shown = shown.map_err(|_| Error::Unavailable).flatten();
+                let shown = shown.map_err(|_| why("The browser could not be looked at".into()))?;
+                let known = &mut self.state.chat.known;
+                known.outside |= shown.iter().any(|s| s.others);
+                self.seen_here = Some(known.read(&shown));
+            }
+            Tool::DoHere { steps } => {
+                if self.pending.is_some() {
+                    return Err(why("One question at a time.".into()));
+                }
+                require(!steps.is_empty() && steps.len() <= hands::STEPS)?;
+                let known = &self.state.chat.known;
+                let steps = steps.into_iter().map(|step| known.step(step).map_err(why));
+                let steps = steps.collect::<Result<Vec<_>>>()?;
+                // What a page says may have led to this.
+                let outside = known.outside || self.state.searches() > 0 || self.pages() > 0;
+                // An address could carry out what was read here.
+                if self.private() && self.led {
+                    let own = |is: &hands::Is| match is {
+                        hands::Is::Page(url) => known.has(is) || self.known_address(url),
+                        _ => true,
+                    };
+                    let written = |s: &hands::Step| {
+                        [&s.text, &s.more]
+                            .into_iter()
+                            .flat_map(|words| hands::addresses(words))
+                            .all(|url| self.known_address(url))
+                    };
+                    if !steps.iter().all(|s| s.with.iter().all(own) && written(s)) {
+                        return Err(why(
+                            "Only addresses that stood on a page of this search or that they gave, or the front page of a site they named. Leave the others out."
+                                .into(),
+                        ));
+                    }
+                } else if self.private() {
+                    let words = self.state.words();
+                    let mut led = (steps.iter())
+                        .filter(|s| matches!(s.does, hands::Do::Open | hands::Do::Move));
+                    let safe = |is: &hands::Is| match is {
+                        hands::Is::Page(url) => {
+                            known.has(is)
+                                || words.contains(url.as_str())
+                                || url::Url::parse(url).is_ok_and(|url| self.state.seen(&url))
+                                || bare_address(url)
+                        }
+                        _ => true,
+                    };
+                    if !led.all(|s| s.with.iter().all(safe)) {
+                        return Err(why(
+                            "Open the site itself, without what stands behind it.".into()
+                        ));
+                    }
+                }
+                let Some(question) = known.question(&steps, outside) else {
+                    return self.do_here(steps).await;
+                };
+                let id = ResourceId::generate();
+                let card = self.state.agent;
+                self.status(TaskState::NeedsYou).await?;
+                self.events.push(Event::Permission(Permission {
+                    id,
+                    card,
+                    effect: Effect::Here,
+                    target: String::new(),
+                    preview: question,
+                    cost: None,
+                    why: String::new(),
+                }));
+                self.pending = Some((id, Pending::Here(steps)));
+                self.log(Activity::Asked(card, Effect::Here));
+            }
+            Tool::TellWork { work, does } => {
+                if does == model::ToWork::AsksAnother {
+                    return Err(why(
+                        "Then it is a question of its own. That work goes on as it is: answer this one yourself, and read it with what was asked there."
+                            .into(),
+                    ));
+                }
+                let others = &self.state.chat.others;
+                let other = work.checked_sub(1).and_then(|n| others.get(n)).copied();
+                let other = other.ok_or_else(|| why("There is no such work".into()))?;
+                // Whatever a page said may have led to this from there on.
+                if !self.may_ask() {
+                    return Err(why("You have begun yourself, so answer them".into()));
+                }
+                // Their own words, never what was made of them.
+                let words = self.state.request.words.clone();
+                (self.host.tell(key, other, words))
+                    .map_err(|_| why("It is done by now, so answer them yourself".into()))?;
             }
             Tool::ProposeWatch {
                 source,
@@ -1012,6 +1298,32 @@ impl<H: Host + Checkpoints + 'static> Run<H> {
     }
 
     /// The search of this run that listed `url`.
+    /// It stood somewhere already, letter for letter, or is the front page of
+    /// a site they named.
+    fn known_address(&self, url: &str) -> bool {
+        let words = self.state.words();
+        let Ok(parsed) = url::Url::parse(url) else {
+            return false;
+        };
+        let same = |u: &str| url::Url::parse(u).is_ok_and(|u| u == parsed);
+        let read = self.state.sources.iter().filter(|s| public(s));
+        hands::addresses(&words).any(same)
+            || self.state.tried.iter().any(|u| same(u))
+            || self.state.earlier.seen.iter().any(|(_, u)| same(u))
+            || read.into_iter().any(|s| {
+                s.page.as_ref().is_some_and(|(u, _)| same(u)) || hands::addresses(&s.text).any(same)
+            })
+            || named_alone(url, &words)
+    }
+
+    /// What went out in searches or came in from outside until now.
+    fn public(&self) -> String {
+        let read = self.state.sources.iter().filter(|s| public(s));
+        let read = read.flat_map(|s| [s.page.as_ref().map_or("", |(_, t)| t), &s.text]);
+        let all = self.queries.iter().map(String::as_str).chain(read);
+        all.collect::<Vec<_>>().join("\n")
+    }
+
     fn result_of(&self, url: &str) -> Option<CardId> {
         self.state
             .sources
@@ -1110,13 +1422,9 @@ impl<H: Host + Checkpoints + 'static> Run<H> {
         card(&self.product, scope, item.id).await.map(Some)
     }
 
+    /// Something of theirs was read, by whatever way.
     pub(super) fn private(&self) -> bool {
-        self.state.private_outline
-            || self.state.request.workspace
-            || self.state.chosen().next().is_some()
-            || self.state.earlier.private
-            || self.state.visited()
-            || !self.state.request.workflows.is_empty()
+        self.state.given() || self.state.private_outline || self.state.chat.known.looked()
     }
 
     /// Asks to open pages of one site as the person: only a site they named
@@ -1216,6 +1524,8 @@ impl<H: Host + Checkpoints + 'static> Run<H> {
             effect: Effect::Enter,
             target: format!("https://{site}"),
             preview: pages.join("\n"),
+            cost: None,
+            why: String::new(),
         }));
         self.pending = Some((id, Pending::Pages(pages)));
         self.log(Activity::Asked(card, Effect::Enter));
@@ -1227,6 +1537,9 @@ impl<H: Host + Checkpoints + 'static> Run<H> {
     async fn enter(&mut self, pages: Vec<String>) -> Result<()> {
         let scope = self.key().scope();
         for url in pages {
+            if let Some(command) = self.recv.interruption() {
+                return self.stop_run(command).await;
+            }
             let title = crate::sites::site_of(&url)
                 .map(|s| crate::sites::site_name(&s))
                 .ok_or(Error::Invalid)?;
@@ -1247,6 +1560,9 @@ impl<H: Host + Checkpoints + 'static> Run<H> {
                 return Err(Error::Missing);
             };
             require(now == url)?;
+            if let Some(command) = self.recv.interruption() {
+                return self.stop_run(command).await;
+            }
             let site = crate::sites::site_of(&url).ok_or(Error::Invalid)?;
             if !self.state.entered.contains(&site) {
                 self.state.entered.push(site);
@@ -1294,26 +1610,102 @@ impl<H: Host + Checkpoints + 'static> Run<H> {
         });
     }
 
+    /// What it wrote for them to keep becomes a note of theirs, once.
+    async fn keep_note(&mut self) -> Result<()> {
+        let kept = |a: &Activity| matches!(a, Activity::Note(_));
+        let Some((answer, _)) = self.state.card else {
+            return Ok(());
+        };
+        let before = self.state.record.iter().rev().copied().find(kept);
+        if self.state.request.beside || before.is_some() && !self.state.chat.renews {
+            return Ok(());
+        }
+        let noted = |blocks: &[Block]| {
+            blocks.iter().find_map(|b| match &b.part {
+                Part::Written {
+                    section: Section::Note { title, text },
+                } => Some(match title.is_empty() {
+                    true => text.clone(),
+                    false => format!("# {title}\n\n{text}"),
+                }),
+                _ => None,
+            })
+        };
+        let Some(words) = noted(self.answer().blocks()) else {
+            return Ok(());
+        };
+        let was = self.answer().earlier().and_then(noted);
+        if was.as_ref() == Some(&words) {
+            return Ok(());
+        }
+        // The text of before lies in a note. This takes its place there,
+        // unless they wrote on in it: then it is theirs, and this another.
+        if let (Some(Activity::Note(id)), Some(was)) = (before, was)
+            && let Ok(CardKind::Note(note)) = card(&self.product, self.key().scope(), id)
+                .await
+                .map(|c| c.kind)
+            && let Ok(View::Resource(kept)) =
+                (self.product.read(self.key().scope(), Query::Resource(note))).await
+            && let ResourceContent::Note { document } = &kept.draft.content
+            && letters(&document.plain_text()).eq(letters(&was))
+        {
+            require(!self.control.stopping())?;
+            let edit = CanvasEdit::TypedNote(note, words);
+            let scope = self.key().scope();
+            let op = self.product.edit(scope, self.state.revision, edit).await?;
+            self.state.revision = op.revision;
+            return Ok(());
+        }
+        require(!self.control.stopping())?;
+        let edit = CanvasEdit::KeepNote(answer, words);
+        let scope = self.key().scope();
+        let op = self.product.edit(scope, self.state.revision, edit).await?;
+        self.state.revision = op.revision;
+        let item = self.new_card(&op).await?;
+        self.log(Activity::Note(item.id));
+        Ok(())
+    }
+
     pub(super) async fn complete(&mut self) -> Result<()> {
-        if self.state.named.is_none() {
+        if let Some(command) = self.recv.interruption() {
+            return self.stop_run(command).await;
+        }
+        if let Err(why) = self.keep_note().await {
+            // The words stand in the answer all the same.
+            self.trace(|| format!("the note was not kept: {why:?}"));
+        }
+        if self.state.named.is_none() && !self.state.request.aside {
             let snapshot = self.product.snapshot(self.key().scope()).await?;
             if let Some(canvas) = snapshot.canvas.as_ref()
                 && canvas.workspace.day.is_none()
                 && canvas.workspace.name.is_empty()
             {
                 let question = self.state.request.words.trim();
-                let mut name: String = question
-                    .chars()
-                    .take_while(|c| !matches!(c, '/' | '\n' | '\r' | '?'))
-                    .take(40)
-                    .collect();
-                if question[name.len()..].starts_with(char::is_alphanumeric)
-                    && let Some((head, _)) = name.rsplit_once(char::is_whitespace)
-                {
-                    name.truncate(head.len());
-                }
-                let name = name.trim().to_owned();
-                if safe(&name, 160)
+                let (blocks, sources) = (self.answer().blocks(), &self.state.sources);
+                let layout = layout::Layout::of(blocks, sources, question);
+                // One line answers it, so there is nothing to come back to
+                // and it is no work with a name.
+                let short = matches!(
+                    layout.stands,
+                    layout::Stands::Fact(_) | layout::Stands::Said
+                );
+                let named = layout.name(question).or(self.called.take());
+                let name = named.unwrap_or_else(|| {
+                    let mut name: String = question
+                        .chars()
+                        .take_while(|c| !matches!(c, '/' | '\n' | '\r' | '?'))
+                        .take(40)
+                        .collect();
+                    if question[name.len()..].starts_with(char::is_alphanumeric)
+                        && let Some((head, _)) = name.rsplit_once(char::is_whitespace)
+                    {
+                        name.truncate(head.len());
+                    }
+                    zephium_search::search_name(&name, "")
+                });
+                if !short
+                    && !self.control.stopping()
+                    && safe(&name, 160)
                     && self
                         .submit(Intent::RenameWorkspace(name.clone()))
                         .await
@@ -1323,6 +1715,10 @@ impl<H: Host + Checkpoints + 'static> Run<H> {
                 }
             }
         }
+        if let Some(command) = self.recv.interruption() {
+            return self.stop_run(command).await;
+        }
+        self.state.chat.renews = false;
         self.status(TaskState::Done).await?;
         self.log(Activity::Finished);
         Ok(())
@@ -1392,6 +1788,15 @@ impl<H: Host + Checkpoints + 'static> Run<H> {
             }
             other => other?,
         };
+        // One figure is a line, and no table with a single place in it.
+        if let (Part::Table { columns, rows, .. }, Some(Output::Table(told, _))) =
+            (&block.part, values.get(&block.id))
+            && let ([_, _], [_], Some([_, value])) =
+                (&columns[..], &rows[..], told.first().map(|r| &r[..]))
+        {
+            self.dropped = Some(format!("It comes to {value}. Write that as one line, with the figure in bold and what it is, and nothing else: one figure is no table."));
+            return Ok(());
+        }
         if !self.written {
             self.written = true;
             self.log(Activity::Writing);
@@ -1443,9 +1848,17 @@ impl<H: Host + Checkpoints + 'static> Run<H> {
                 self.events.push(Event::Part(b.clone(), output));
             }
         }
-        self.log(Activity::Part(changed));
+        // A table comes line by line, and is one thing it wrote.
+        if self.state.record.last() != Some(&Activity::Part(changed)) {
+            self.log(Activity::Part(changed));
+        }
         Ok(())
     }
+}
+
+/// What two ways to write the same words have in common.
+fn letters(words: &str) -> impl Iterator<Item = char> + '_ {
+    words.chars().filter(|c| c.is_alphanumeric())
 }
 
 pub(super) fn answer_resource(title: &str) -> ResourceDraft {

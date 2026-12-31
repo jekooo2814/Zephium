@@ -120,7 +120,12 @@ pub struct PageRow {
     pub price: SharedString,
     pub words: SharedString,
     pub icon: Option<Arc<RenderImage>>,
+    /// Stands there instead of a mark, for what has no site of its own.
+    pub sign: Option<Sign>,
     pub picture: Still,
+    /// Others beside it have a picture. It keeps the place, so that their
+    /// prices end on one line.
+    pub keeps: bool,
     /// It was made for a small place, and is soft in a large one.
     pub slight: bool,
     /// How wide it stands there.
@@ -144,6 +149,12 @@ impl PageRow {
         }
     }
 
+    /// How wide the place for its picture is.
+    fn beside(&self) -> f32 {
+        let kept = if self.keeps { Self::PICTURE } else { 0. };
+        self.picture().max(kept)
+    }
+
     fn picture(&self) -> f32 {
         match (self.picture.is_none(), self.first) {
             (true, _) => 0.,
@@ -164,7 +175,7 @@ impl PageRow {
 
     /// How wide its title and its words are in a list this wide.
     fn widths(&self, wide: f32, cx: &App) -> (f32, f32) {
-        let picture = self.picture();
+        let picture = self.beside();
         let beside = if picture > 0. { picture + 16. } else { 0. };
         let wide = wide - WORDS - beside;
         let price = match self.price.is_empty() {
@@ -223,7 +234,7 @@ impl RenderOnce for PageRow {
             Some(wide) => self.lines(wide, cx),
             None => (2, Self::steps(self.first).2),
         };
-        let picture = self.picture();
+        let (picture, beside) = (self.picture(), self.beside());
         let front = self.front();
         let (said, told_) = self.fitted(self.wide, (of_title, of_words), cx);
         let lift = (f32::from(title.line) - MARK) / 2.;
@@ -236,8 +247,13 @@ impl RenderOnce for PageRow {
                     .flex_none()
                     .w(s.at(WORDS))
                     .pt(s.at(lift))
-                    .when(self.icon.is_some() || !self.site.is_empty(), |el| {
-                        el.child(site_mark(self.icon, &self.site, MARK, &look, s))
+                    .map(|el| match self.sign {
+                        Some(sign) => {
+                            let ink = look.ink.secondary;
+                            el.child(Glyph::new(sign).size(s.at(MARK)).color(ink))
+                        }
+                        None if self.icon.is_none() && self.site.is_empty() => el,
+                        None => el.child(site_mark(self.icon, MARK, &look, s)),
                     }),
             )
             .child(
@@ -263,12 +279,13 @@ impl RenderOnce for PageRow {
                     )
                     .child(told(front.len(), told_, words, of_words, &look, s)),
             )
-            .when(picture > 0., |el| {
+            .when(beside > 0., |el| {
                 el.child(
                     div()
                         .flex_none()
                         .ml(s.at(16.))
-                        .size(s.at(picture))
+                        .w(s.at(beside))
+                        .h(s.at(picture))
                         .child(Pane {
                             still: self.picture,
                             corner: radius::row(),
@@ -458,6 +475,8 @@ pub struct Head {
     pub name: SharedString,
     /// The name is of something worth its size: a film, a place, a person.
     pub grand: bool,
+    /// The name next to it, which is as large.
+    pub next: SharedString,
     /// Its own mark, before its name.
     pub icon: Option<Arc<RenderImage>>,
     /// One line on what it is.
@@ -500,8 +519,8 @@ pub const MARGIN: f32 = 44.;
 
 impl Head {
     /// How far under its name the middle of a big answer is.
-    pub fn level(&self) -> f32 {
-        let step = self.name_step();
+    pub fn level(&self, cx: &App) -> f32 {
+        let step = self.name_step(cx);
         f32::from(step.line) + 6. + high(text::display(), 1) / 2.
     }
 
@@ -512,11 +531,17 @@ impl Head {
         said.map_or(0., |(_, said)| sign + width(said, text::display(), cx))
     }
 
-    fn name_step(&self) -> Step {
-        if self.grand {
+    /// A name that would be cut is told smaller instead.
+    fn name_step(&self, cx: &App) -> Step {
+        if !self.grand {
+            return text::title();
+        }
+        let room = self.wide - self.icon.as_ref().map_or(0., |_| ITS_MARK + 14.);
+        let fits = |name| lines(name, text::display(), room, 3, cx) < 3;
+        if fits(&self.name) && fits(&self.next) {
             text::display()
         } else {
-            text::title()
+            text::heading()
         }
     }
 
@@ -527,7 +552,7 @@ impl Head {
     }
 
     pub fn height(&self, wide: f32, cx: &App) -> f32 {
-        let step = self.name_step();
+        let step = self.name_step(cx);
         let mut high_ = high(step, lines(&self.name, step, wide, 2, cx));
         if self.said.is_some() {
             high_ += 6. + high(text::display(), 1);
@@ -569,7 +594,7 @@ impl RenderOnce for Head {
     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
         let look = cx.look();
         let s = self.scale;
-        let step = self.name_step();
+        let step = self.name_step(cx);
         let words = self.told(self.wide, cx);
         let line = |words: SharedString, most| {
             say(words, text::reading(), most, look.ink.secondary, s).max_w(s.at(LINE))
@@ -591,7 +616,7 @@ impl RenderOnce for Head {
                     .items_center()
                     .gap(s.of(space::s6()))
                     .children(self.icon.map(|icon| {
-                        site_mark(Some(icon), "", ITS_MARK, &look, s).mr(s.of(space::s8()))
+                        site_mark(Some(icon), ITS_MARK, &look, s).mr(s.of(space::s8()))
                     }))
                     .child(say(self.name, step, 2, ink, s))
                     .when(self.shelf.over || self.shelf.focused, |el| {
@@ -696,7 +721,7 @@ impl RenderOnce for Told {
                 .flex()
                 .items_center()
                 .gap(s.of(space::s6()))
-                .child(site_mark(whose.icon, &whose.name, Self::SIGN, &look, s))
+                .child(site_mark(whose.icon, Self::SIGN, &look, s))
                 .child(say(whose.name, text::label(), 1, ink, s))
         });
         div()
@@ -732,13 +757,16 @@ pub struct Strip {
     pub time: SharedString,
     /// It continues the search over it.
     pub follows: bool,
-    /// How much of its end its pages take.
+    /// How much room its pages take in it, small, after its name.
     pub taken: f32,
     pub shelf: Shelf,
     pub scale: Scale,
 }
 
 impl Strip {
+    const NAME: f32 = 460.;
+    const GAP: f32 = 12.;
+
     pub fn height(&self) -> f32 {
         if self.is_tall() {
             // What came of it lies in it, small.
@@ -748,6 +776,23 @@ impl Strip {
         }
     }
 
+    fn step(&self) -> Step {
+        match self.follows {
+            true => text::label(),
+            false => text::title(),
+        }
+    }
+
+    fn start(&self) -> f32 {
+        PAD + if self.follows { 20. } else { 0. }
+    }
+
+    /// Where its pages begin, from its own left.
+    pub fn pages(&self, cx: &App) -> f32 {
+        let name = width(&self.name, self.step(), cx).min(Self::NAME);
+        self.start() + name + Self::GAP + 4.
+    }
+
     fn is_tall(&self) -> bool {
         !self.opened.is_empty() || !self.noted.is_empty()
     }
@@ -755,7 +800,7 @@ impl Strip {
 
 /// The side of a site's mark in a line, and the height of a line with pages.
 const TINY: f32 = 14.;
-const TALL: f32 = 100.;
+const TALL: f32 = 56.;
 
 fn tiny(mark: Arc<RenderImage>, scale: Scale) -> gpui::Img {
     gpui::img(mark)
@@ -769,28 +814,23 @@ impl RenderOnce for Strip {
         let look = cx.look();
         let s = self.scale;
         let tall = self.is_tall();
-        // There is room for two lines of what came of it.
-        let named = 2 - usize::from(!self.noted.is_empty());
-        let more = self.opened.len().saturating_sub(named);
+        let more = self.opened.len().saturating_sub(1);
         let line_high = self.height_line();
-        let name = if self.follows {
-            text::label()
-        } else {
-            text::title()
-        };
+        let (name, start) = (self.step(), self.start());
         let quiet = |words: SharedString| say(words, text::body(), 1, look.ink.tertiary, s);
         let line = div()
             .flex()
             .items_center()
-            .gap(s.at(12.))
+            .gap(s.at(Self::GAP))
             .min_w_0()
-            // It ends where the line does, and never under what lies beside it.
             .child(
                 div()
                     .flex_none()
-                    .max_w(gpui::relative(1.))
-                    .child(say(self.name, name, 1, look.ink.primary, s).max_w(s.at(460.))),
+                    .child(say(self.name, name, 1, look.ink.primary, s).max_w(s.at(Self::NAME))),
             )
+            .when(self.taken > 0., |el| {
+                el.child(div().flex_none().w(s.at(self.taken)))
+            })
             .when(!self.said.is_empty(), |el| {
                 el.child(say(self.said, text::body(), 1, look.ink.secondary, s).figures())
             })
@@ -804,13 +844,37 @@ impl RenderOnce for Strip {
                 )
                 .child(quiet(self.found))
             });
+        // What came of it goes on in the same line.
+        let opened = self.opened.into_iter().next().map(|(title, mark)| {
+            let title = say(title, text::body(), 1, look.ink.secondary, s);
+            div()
+                .flex()
+                .min_w_0()
+                .items_center()
+                .gap(s.at(8.))
+                .children(mark.map(|mark| tiny(mark, s)))
+                .child(title.min_w_0())
+                .when(more > 0, |el| {
+                    el.child(quiet(format!("and {more} more").into()).flex_none())
+                })
+        });
+        let noted = (!self.noted.is_empty()).then(|| {
+            let sign = Glyph::new(Sign::Note).size(s.at(TINY));
+            let line = div().flex().flex_none().items_center().gap(s.at(8.));
+            line.child(sign.color(look.ink.tertiary)).child(say(
+                self.noted,
+                text::body(),
+                1,
+                look.ink.secondary,
+                s,
+            ))
+        });
         ground(self.shelf, &look, s)
             .flex()
             .flex_col()
             .justify_center()
-            .gap(s.at(4.))
-            .pl(s.at(if self.follows { PAD + 20. } else { PAD }))
-            .pr(s.at(PAD + self.taken + if self.taken > 0. { 16. } else { 0. }))
+            .pl(s.at(start))
+            .pr(s.at(PAD))
             .child(margin(
                 self.time,
                 0.,
@@ -818,45 +882,7 @@ impl RenderOnce for Strip {
                 &look,
                 s,
             ))
-            .child(line)
-            .when(!self.noted.is_empty(), |el| {
-                let sign = Glyph::new(Sign::Note)
-                    .size(s.at(TINY))
-                    .color(look.ink.tertiary);
-                let noted = say(self.noted, text::body(), 1, look.ink.secondary, s);
-                el.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(s.at(8.))
-                        .child(sign)
-                        .child(noted),
-                )
-            })
-            .children(
-                self.opened
-                    .into_iter()
-                    .take(named)
-                    .enumerate()
-                    .map(|(i, (title, mark))| {
-                        let title = say(title, text::body(), 1, look.ink.secondary, s);
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(s.at(8.))
-                            .child(match mark {
-                                Some(mark) => tiny(mark, s).into_any_element(),
-                                None => Glyph::new(Sign::Page)
-                                    .size(s.at(TINY))
-                                    .color(look.ink.tertiary)
-                                    .into_any_element(),
-                            })
-                            .child(title.min_w_0())
-                            .when(i + 1 == named && more > 0, |el| {
-                                el.child(quiet(format!("and {more} more").into()).flex_none())
-                            })
-                    }),
-            )
+            .child(line.children(opened).children(noted))
     }
 }
 

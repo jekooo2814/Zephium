@@ -33,7 +33,8 @@ pub enum Voice {
     Listening(gpui::Entity<Spoken>),
     Finishing,
     Live(gpui::Entity<Spoken>, bool),
-    Disconnected(&'static str),
+    /// Why, the system setting that helps, and how to go on.
+    Disconnected(&'static str, &'static str, &'static str),
     Issue(zephium_host::voice::Fault),
     /// What was heard of the person so far, and how loud they are.
     Hears(SharedString, [f32; 5]),
@@ -53,6 +54,8 @@ enum Over {
     Run,
     /// Every agent at work here.
     Agents,
+    /// The words for an agent of the workspace.
+    Work,
     /// A decision, by its number.
     Asks(u64),
     Voice,
@@ -108,6 +111,17 @@ impl IslandState {
     }
 }
 
+impl Shell {
+    /// Something is open at the bottom. One line about a run is not: it can
+    /// stay for hours.
+    pub(super) fn stands_at_bottom(&self) -> bool {
+        !matches!(
+            self.island.over,
+            Over::Nothing | Over::Line(_) | Over::Focus
+        )
+    }
+}
+
 /// Notes how large the thing around it came out.
 fn noted(note: impl Fn(gpui::Size<Pixels>) -> bool + 'static) -> impl IntoElement {
     canvas(
@@ -152,7 +166,12 @@ impl Shell {
             .runs
             .active
             .iter()
-            .any(|key| Some(*key) != self.connected.agent.key)
+            .any(|key| Some(*key) != self.connected.agent.key && !self.stands_here(key))
+    }
+
+    /// Whether it is told on this canvas already, as a piece of work.
+    fn stands_here(&self, key: &crate::pages::runs::Key) -> bool {
+        self.working.card_of(key.run).is_some()
     }
 
     fn island_runs(&self) -> impl Iterator<Item = &crate::pages::runs::Key> {
@@ -165,14 +184,53 @@ impl Shell {
             .runs
             .active
             .iter()
-            .filter(move |key| Some(**key) != beside)
+            .filter(move |key| Some(**key) != beside && !self.stands_here(key))
     }
 
     /// What the island holds now, and what it looks like.
-    fn over_island(&mut self, wide: Pixels, cx: &mut Context<Self>) -> (Over, Option<AnyElement>) {
+    fn over_island(
+        &mut self,
+        wide: Pixels,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> (Over, Option<AnyElement>) {
         let over_page = self.place != Place::Canvas;
         if let Some(voice) = self.island.voice.clone() {
-            return (Over::Voice, Some(self.voice_part(voice, wide, cx)));
+            let sheet = self.stop_sheet(cx).or_else(|| self.voice_review(wide, cx));
+            // Nothing counts down before them. It is said once it matters.
+            let ends = self.live_limits().and_then(|(seconds, _, low)| {
+                if seconds <= 30 {
+                    Some("Voice ends in less than half a minute")
+                } else {
+                    low.then_some("Voice is close to its limit")
+                }
+            });
+            let limits = ends.map(|words| {
+                div()
+                    .px(space::s12())
+                    .pt(space::s6())
+                    .step(text::small())
+                    .text_color(cx.look().ink.secondary)
+                    .child(words)
+            });
+            let row = self.voice_part(voice, wide, cx);
+            return (
+                Over::Voice,
+                Some(
+                    div()
+                        .w(wide)
+                        .flex()
+                        .flex_col()
+                        .children(sheet.map(|s| s.width(wide).bare()))
+                        .children(limits)
+                        .child(row)
+                        .into_any_element(),
+                ),
+            );
+        }
+        // While the agent's place is open, what it has to say stands there.
+        if self.aside_out() {
+            return (Over::Nothing, None);
         }
         if self.flow.stop.is_some() {
             let sheet = self.stop_sheet(cx).map(|sheet| {
@@ -181,9 +239,19 @@ impl Shell {
             });
             return (Over::Asks(self.flow_serial()), sheet);
         }
+        if self.speaks_to_session()
+            && self.place == Place::Canvas
+            && self.places.open.is_none()
+            && let Some(part) = self.session_part(wide, window, cx)
+        {
+            return (Over::Work, Some(part));
+        }
         if (!over_page || self.focus_status().is_some())
             && self.show_agents()
-            && !matches!(self.run_line(), Some(RunLine::Asking { .. }))
+            && !matches!(
+                self.run_line(),
+                Some(RunLine::Asking { .. } | RunLine::Question { .. })
+            )
         {
             return if self.island.open {
                 (Over::Agents, Some(self.agents_part(wide, cx)))
@@ -207,7 +275,14 @@ impl Shell {
                 page: Some(page), ..
             } => Some(*page) == self.front_card(),
             RunLine::Asking { .. } => false,
-            _ if self.connected.agent.page.is_some() => self.talking_here(),
+            // What was said in the chat is answered there. Only while it works
+            // with the chat closed is there something to say of it here.
+            line if self.connected.agent.aside => !matches!(
+                line,
+                RunLine::Starting { .. } | RunLine::Working { .. } | RunLine::Stopping
+            ),
+            // It stands on the canvas with its answers.
+            RunLine::Question { .. } => !over_page,
             _ => over_page && self.focus_status().is_none(),
         };
         if quiet {
@@ -231,6 +306,7 @@ impl Shell {
     /// Whether the canvas's own tools are there: never over an open page.
     pub(super) fn has_tools(&self, cx: &Context<Self>) -> bool {
         self.places.open.is_none()
+            && !self.steps_alone(cx)
             && self.beside_card(cx) > 0.
             && (self.dock.target() >= 0.5 || self.is_today())
     }
@@ -248,9 +324,15 @@ impl Shell {
         {
             return None;
         }
+        // Full hands press what they do not mean to.
+        if self.island.voice.is_none() && self.steps_alone(cx) {
+            return None;
+        }
         let beside = self.beside_card(cx);
-        let has_tools = self.island.voice.is_none() && self.has_tools(cx);
-        let most = well.width - space::s16() * 2.;
+        let whole = self.whole_talk(well.width, cx);
+        let has_tools = self.island.voice.is_none() && whole.is_none() && self.has_tools(cx);
+        let room = whole.unwrap_or(well.width);
+        let most = room - space::s16() * 2.;
         let wide = size::ask().min(most - Island::pad() * 2.);
         let (over, held) = self.with_focus(wide, window, cx);
         let reduce = self.reduce();
@@ -270,7 +352,9 @@ impl Shell {
                 return None;
             }
         }
-        let tools = has_tools.then(|| self.tools_row(cx));
+        // Where the bar is short of room, names are the first to go.
+        let named = room >= size::named_room();
+        let tools = has_tools.then(|| self.tools_row(named, cx));
         let island = &mut self.island;
         let (over_w, over_h) = island.laid.get();
         let tools_w = if has_tools { island.tools.get() } else { 0. };
@@ -312,11 +396,13 @@ impl Shell {
                 }));
             (el.into_any_element(), px(over_w), island.words.part())
         });
-        let at = point(
-            (well.width - now_w) / 2.,
-            well.height - space::s16() - now_h,
-        );
+        let at = point((room - now_w) / 2., well.height - space::s16() - now_h);
         let covers = Bounds::new(at, area(now_w, now_h));
+        if whole.is_some() {
+            // The talk ends above the field that stands over it.
+            self.session_layer
+                .update(cx, |l, cx| l.stands_over(px(h) + space::s16(), cx));
+        }
         let seen = match (over, self.place) {
             (Over::Voice, _) => 1.,
             (Over::Nothing, _) | (_, Place::Canvas) => beside,
@@ -334,6 +420,19 @@ impl Shell {
                 tools,
             })
             .into_any_element();
+        // Its shadow ends with the talk and leaves the page beside it clean.
+        let el = match whole {
+            Some(talk) => div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .w(talk)
+                .h_full()
+                .overflow_hidden()
+                .child(el)
+                .into_any_element(),
+            None => el,
+        };
         Some((el, covers))
     }
 
@@ -638,7 +737,7 @@ impl Shell {
     }
 
     /// What can be done about the run from its line.
-    fn run_actions(&self, line: &RunLine, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn run_actions(&self, line: &RunLine, cx: &mut Context<Self>) -> AnyElement {
         let close = |name: &'static str, id: u64, cx: &mut Context<Self>| {
             Button::icon("run-dismiss", Sign::Close, name)
                 .size(ButtonSize::Small)
@@ -671,6 +770,9 @@ impl Shell {
                             this.open_card(card, window, cx)
                         })),
                 );
+            }
+            RunLine::Question { .. } => {
+                actions.push(button("run-answer", "Answer".into(), RunIntent::Result, cx));
             }
             RunLine::Asking { page: None, .. } | RunLine::Stopping => {}
             RunLine::Stopped { id, .. } => {
@@ -715,34 +817,21 @@ impl Shell {
             .into_any_element()
     }
 
-    fn tools_row(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn tools_row(&self, named: bool, cx: &mut Context<Self>) -> AnyElement {
         let wide = self.island.tools.clone();
-        let live = self.live_available();
         div()
             .relative()
             .flex()
             .flex_none()
             .items_center()
             .gap(space::s2())
-            .children(self.pointers(cx))
+            .child(self.pointer_tool(cx))
             .child(apart(cx))
             .child(self.adds(cx))
-            .child(
-                Button::icon(
-                    "island-voice",
-                    Sign::Speak,
-                    if live {
-                        "Live voice · Send audio to Zephium"
-                    } else {
-                        "Talk or dictate"
-                    },
-                )
-                .when(!live, |b| {
-                    b.when_some(self.keys_of("work.dictate"), |b, k| b.help_keys(k))
-                })
-                .on_press(self.on_shell(cx, |s, w, cx| s.start_live(w, cx))),
-            )
-            .when(!self.store.link.private, |el| el.child(self.asks(cx)))
+            .child(self.talk_tool(named, cx))
+            .when(!self.store.link.private, |el| {
+                el.child(self.asks(cx)).children(self.starts(cx))
+            })
             .child(apart(cx))
             .child(self.nearness(cx))
             .child(noted(move |size| {

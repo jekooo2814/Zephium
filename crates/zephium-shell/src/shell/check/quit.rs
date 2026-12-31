@@ -88,6 +88,9 @@ impl<H: Capture> Check<'_, H> {
     pub(super) async fn quit_with(&mut self, port: u16) -> Result<()> {
         let kind = std::env::var("ZEPHIUM_QUIT_WITH").unwrap_or_else(|_| "nothing".into());
         let kind = kind.as_str();
+        let pause = cfg!(windows)
+            && std::env::var_os("ZEPHIUM_CHECK_REOPEN").is_some()
+            && std::env::var_os("ZEPHIUM_CHECK_PAUSE").is_some();
         if kind == "reopen" {
             // Read the restored workspace before changing it. Never queue another note.
             record("window ready", true);
@@ -106,6 +109,50 @@ impl<H: Capture> Check<'_, H> {
                 false
             };
             ensure!(record("note restored", restored));
+            #[cfg(windows)]
+            if std::env::var_os("ZEPHIUM_CHECK_REOPEN").is_some() {
+                // Only the command line supplies this page. Never navigate
+                // here to make a lost handover look like a successful one.
+                let address = format!("{}window", self.url);
+                ensure!(
+                    self.within_seconds("local page loaded", 20, |s| {
+                        s.front_card().is_some_and(|id| {
+                            loaded(s, id, &address, "Walking map") && s.pages.borrow().presented(id)
+                        })
+                    })
+                    .await?
+                );
+                ensure!(
+                    self.wait(
+                        if pause {
+                            "partial paused"
+                        } else {
+                            "partial stopped"
+                        },
+                        |s| {
+                            matches!(s.downloads.as_slice(), [row]
+                            if row.name.as_ref() == "journal.txt"
+                                && if pause {
+                                    row.got == downloads::Got::PausedRestart && row.received > 0
+                                } else {
+                                    row.got == downloads::Got::Stopped
+                                })
+                        }
+                    )
+                    .await?
+                );
+                ensure!(record(
+                    "address visible",
+                    self.update(|s, w, _| {
+                        w.is_visible()
+                            && s.front_card().is_some_and(|id| {
+                                loaded(s, id, &address, "Walking map")
+                                    && s.pages.borrow().presented(id)
+                            })
+                    })?
+                ));
+                return Ok(());
+            }
             self.local_page(&format!("{}window", self.url), "Walking map")
                 .await?;
             return Ok(());
@@ -143,6 +190,20 @@ impl<H: Capture> Check<'_, H> {
             let journal = self.local_page(&first, "Field notes").await?;
             if wants("download") {
                 self.save_journal(journal).await?;
+                if pause {
+                    self.update(|s, _, cx| {
+                        if let Some(row) = s
+                            .downloads
+                            .iter()
+                            .find(|row| row.name.as_ref() == "journal.txt")
+                        {
+                            s.download_intent(downloads::DownloadIntent::Pause(row.id.clone()), cx);
+                        }
+                    })?;
+                    ensure!(self.wait("journal paused", |s| {
+                        matches!(s.downloads.as_slice(), [row] if row.got == downloads::Got::Paused && row.received > 0)
+                    }).await?);
+                }
             }
             if wants("page") {
                 Some((journal, self.local_page(&second, "Coastal journal").await?))
@@ -175,7 +236,9 @@ impl<H: Capture> Check<'_, H> {
                 ));
             }
             if wants("download") {
-                ensure!(record("open download", receiving(s)));
+                ensure!(record("open download", if pause {
+                    matches!(s.downloads.as_slice(), [row] if row.got == downloads::Got::Paused && row.received > 0)
+                } else { receiving(s) }));
             }
             if let Some(script) = agent {
                 let a = &s.connected.agent;

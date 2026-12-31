@@ -20,7 +20,16 @@ pub(super) struct State {
     issued: Option<Revision>,
     #[serde(default)]
     pub plan: Vec<String>,
+    /// The way there it came with, and what the person made of it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub road: Option<Road>,
     corrections: Vec<String>,
+    /// What an earlier version asked while it went on.
+    #[serde(default, skip_serializing, rename = "asked")]
+    _asked: serde::de::IgnoredAny,
+    /// What it asked them. Until they say it nothing runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    asks: Option<Asks>,
     agent: CardId,
     card: Option<(CardId, ResourceId)>,
     pub answer: Answer,
@@ -57,6 +66,9 @@ pub(super) struct State {
     guides: Vec<String>,
     #[serde(default)]
     recalled: Vec<ResourceId>,
+    /// What it did in the browser itself, as the app said it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub did: Vec<hands::Receipt>,
     #[serde(default)]
     private_outline: bool,
     /// Naming a new space from the question introduces no private context.
@@ -76,19 +88,32 @@ pub(super) struct Earlier {
     pub sources: usize,
     /// It was written from the person's own cards.
     private: bool,
+    /// Pages and results that were seen until then, with what they are called:
+    /// each may be opened, whatever else was looked at.
+    pub seen: Vec<(String, String)>,
+    /// What was looked at of theirs until then.
+    #[serde(skip)]
+    known: hands::Known,
 }
 
 /// What earlier answers may bring along, so there is room for new pages.
 const MAX_EARLIER: usize = 40 * 1024;
 const MAX_EARLIER_WORDS: usize = 8 * 1024;
+const MAX_EARLIER_SEEN: usize = 160;
 
+/// So often a run begins anew where another changed the same meanwhile.
+const MOST_ANEW: usize = 3;
 pub(super) const MAX_SOURCES: usize = 32;
 pub(super) const MAX_FETCHES: usize = 12;
 /// How long a question is worth looking into, and what that may cost, in
 /// millionths of a dollar. The answer is written after it.
 const RESEARCH_TIME: Duration = Duration::from_secs(100);
 const RESEARCH_COST: u32 = 200_000;
+/// A run with more steps than this has no room for another round.
+const ROUND: usize = 140;
 pub(super) const MAX_EVIDENCE: usize = 96 * 1024;
+/// Stands before each question of an earlier talk.
+const ASKED: &str = "Asked: ";
 /// How much a person may ask at once, a long letter they paste included.
 pub const MOST_WORDS: usize = 32 * 1024;
 /// What one page the person attached may keep. They chose it, so it gets
@@ -117,10 +142,27 @@ impl State {
             .iter()
             .any(|a| matches!(a, Activity::Visited(_)))
     }
+    /// They gave it something of theirs along, it was read signed in as them,
+    /// or it opened what was kept for them. What was looked at in the browser,
+    /// and what stands on the canvas by its name, is held against each search
+    /// by itself.
+    pub(super) fn given(&self) -> bool {
+        let mut guides = self.guides.iter();
+        self.request.workspace
+            || self.chosen().next().is_some()
+            || self.earlier.private
+            || self.visited()
+            || !self.request.workflows.is_empty()
+            || !self.recalled.is_empty()
+            || guides.any(|name| skills::guide(&[], name).is_none())
+    }
     /// The question and the answer as plain lines.
     fn written(&self) -> Result<String> {
+        self.lines(format!("{ASKED}{}\n", truncate(&self.request.words, 600).0))
+    }
+    /// The answer as plain lines after these.
+    fn lines(&self, mut out: String) -> Result<String> {
         let outputs = self.answer.render(&self.sources, &self.request.words)?;
-        let mut out = format!("Asked: {}\n", truncate(&self.request.words, 600).0);
         for line in self
             .answer
             .blocks()
@@ -141,10 +183,31 @@ impl State {
         {
             let room = MAX_EARLIER_WORDS.saturating_sub(out.len());
             if room > 0 {
-                out.insert_str(0, &truncate(&prior.text, room).0);
+                let mut prior = truncate(&prior.text, room - 1).0.trim_end().to_owned();
+                prior.push('\n');
+                out.insert_str(0, &prior);
             }
         }
         Ok(out)
+    }
+    /// Every address that came from outside or stood in what it goes on from,
+    /// those with a name first.
+    fn seen_until_now(&self) -> Vec<(String, String)> {
+        let outside = |s: &&Source| s.page.is_some() || matches!(s.kind, CardKind::Search(_));
+        let sources = || self.sources.iter().filter(outside);
+        let pages = sources().filter_map(|s| s.page.clone());
+        let pages = pages.map(|(url, title)| (title, url));
+        let lists = sources().filter(|s| s.page.is_none());
+        let hits = lists.flat_map(|s| evidence::hits(&s.text));
+        let hits = hits.map(|hit| (hit.title, hit.url.to_string()));
+        let told = sources().flat_map(|s| hands::addresses(&s.text));
+        let told = (self.tried.iter().map(String::as_str)).chain(told);
+        let told = told.map(|url| (String::new(), url.to_owned()));
+        let all = pages.chain(hits).chain(self.earlier.seen.iter().cloned());
+        all.chain(told)
+            .filter(|(_, url)| safe(url, 2048) && valid_url(url))
+            .map(|(title, url)| (truncate(&title, 160).0, url))
+            .collect()
     }
     /// Whether the run already asked for this address.
     pub(super) fn seen(&self, url: &url::Url) -> bool {
@@ -221,10 +284,11 @@ impl State {
                 && self.key == key
                 && self.generation > 0
                 && self.revision > 0
-                && self
-                    .named
-                    .as_ref()
-                    .is_none_or(|name| safe(name, 160) && self.request.words.contains(name))
+                && self.named.as_ref().is_none_or(|name| {
+                    let words = &self.request.words;
+                    let copied = words.to_lowercase().contains(&name.to_lowercase());
+                    safe(name, 160) && (copied || answer::layout::worded(name, words))
+                })
                 && self.plan.len() <= 64
                 && self.guides.len() <= 8
                 && self.guides.iter().all(|n| safe(n, 128))
@@ -232,10 +296,12 @@ impl State {
                 && self.plan.iter().all(|s| safe(s, 80))
                 && self.record.len() <= 256
                 && self.corrections.len() <= 16
+                && self.asks.iter().all(Asks::valid)
                 && self.sources.len() <= MAX_SOURCES
                 && self.queue.len() <= MAX_CONTEXT_ITEMS
                 && self.fetches.len() <= MAX_FETCHES
                 && self.tried.len() <= 64
+                && self.earlier.seen.len() <= MAX_EARLIER_SEEN
                 && self.depth.len() <= 64
                 && self.entered.len() <= 8
                 && self.entered.iter().all(|s| safe(s, 256))
@@ -309,7 +375,9 @@ impl Request {
                 && (!self.beside
                     || (!self.workspace && !self.selected.is_empty() && self.workflows.is_empty()))
                 && self.selected.len() <= MAX_CONTEXT_ITEMS
-                && self.workflows.len() <= 16,
+                && self.workflows.len() <= 16
+                && self.before.len() <= MAX_CONTEXT_ITEMS
+                && self.before.iter().all(|line| safe(line, 1024)),
         )?;
         for (i, s) in self.selected.iter().enumerate() {
             require(
@@ -326,9 +394,12 @@ impl Request {
 #[derive(Clone)]
 pub struct Document {
     pub answer: Answer,
+    /// The way there, where it takes more than the answer.
+    pub road: Option<Road>,
     pub sources: Vec<Source>,
     pub outputs: BTreeMap<u16, Output>,
     request: String,
+    asks: Option<Asks>,
 }
 
 /// Page metadata for a product or stay. A shared page image illustrates
@@ -342,12 +413,25 @@ pub struct Listing<'a> {
 impl Document {
     /// How it stands on the canvas.
     pub fn layout(&self) -> super::answer::Layout {
-        super::answer::Layout::of(self.answer.blocks(), &self.sources, &self.request)
+        let words = self.answer.their_words(&self.request);
+        let layout = super::answer::Layout::of(self.answer.blocks(), &self.sources, &words);
+        self.told(layout.settled(&self.answer))
     }
 
     /// How it stands while more of it is written.
     pub fn layout_so_far(&self) -> super::answer::Layout {
-        super::answer::Layout::so_far(self.answer.blocks(), &self.sources, &self.request)
+        let words = self.answer.their_words(&self.request);
+        self.told(super::answer::Layout::so_far(
+            self.answer.blocks(),
+            &self.sources,
+            &words,
+        ))
+    }
+
+    fn told(&self, mut layout: super::answer::Layout) -> super::answer::Layout {
+        let asks = self.asks.clone();
+        layout.told = asks.and_then(|asks| Some((asks.question, asks.said?)));
+        layout
     }
 
     pub fn listing(&self, id: u16) -> Option<Listing<'_>> {
@@ -394,6 +478,15 @@ impl Document {
                 self.answer.language(),
             )
         })
+    }
+
+    /// Shows what was changed by hand before it is kept.
+    pub fn by_hand(&mut self, hand: &Hand) -> Result<()> {
+        let mut next = self.answer.clone();
+        next.by_hand(hand)?;
+        self.outputs = next.refresh(&self.sources, &self.request)?;
+        self.answer = next;
+        Ok(())
     }
 
     /// Local preview for a moving control, including during a model turn.
@@ -463,6 +556,18 @@ impl<H: Host + Checkpoints + 'static> RunService<H> {
         request: Request,
         issued: Revision,
     ) -> Result<Run<H>> {
+        // Others work in the same place. Where one of them was quicker, this
+        // begins from what stands there now.
+        for _ in 0..MOST_ANEW {
+            match self.begin(scope, request.clone(), issued).await {
+                Err(Error::Stale) => {}
+                begun => return begun,
+            }
+        }
+        self.begin(scope, request, issued).await
+    }
+
+    async fn begin(&self, scope: Scope, request: Request, issued: Revision) -> Result<Run<H>> {
         let workspace = scope.workspace.ok_or(Error::Invalid)?;
         request.validate()?;
         let snapshot = self.product.snapshot(scope).await?;
@@ -494,20 +599,30 @@ impl<H: Host + Checkpoints + 'static> RunService<H> {
             }
         }
         earlier.sources = sources.len();
+        // One that is gone by now leaves this one to begin anew.
+        let after = request.after.filter(|id| {
+            let asked = |c: &&Card| matches!(c.kind, CardKind::AgentSession(_));
+            let there = canvas.cards.iter().filter(asked).any(|c| c.id == *id);
+            there && !cards.contains(id) && cards.len() < MAX_SELECTION
+        });
+        cards.extend(after);
         let title = truncate(&request.words, 256).0;
-        let origin = cards.first().copied().map_or(Origin::Field, Origin::Card);
-        let op = self
-            .product
-            .submit(
-                scope,
-                snapshot.revision,
-                Intent::StartRun {
-                    owner: Owner::Agent,
-                    title: title.clone(),
-                    cards,
-                },
-            )
-            .await?;
+        // In the chat it follows what was said before, whatever goes along.
+        let follows = after.filter(|_| request.aside && !request.beside);
+        let from = follows.or_else(|| cards.first().copied());
+        let origin = from.map_or(Origin::Field, Origin::Card);
+        let start = match request.aside {
+            true => Intent::StartTalk {
+                title: title.clone(),
+                cards,
+            },
+            false => Intent::StartRun {
+                owner: Owner::Agent,
+                title: title.clone(),
+                cards,
+            },
+        };
+        let op = self.product.submit(scope, snapshot.revision, start).await?;
         let run = op
             .changes
             .iter()
@@ -572,28 +687,39 @@ impl<H: Host + Checkpoints + 'static> RunService<H> {
     }
 
     fn attach(&self, state: State) -> Run<H> {
-        let (send, recv) = mpsc::channel(8);
+        let (control, recv) = Control::bounded(8);
         Run {
             state,
             product: self.product.clone(),
             host: self.host.clone(),
-            send,
+            control,
             recv,
             actions: vec![],
             pending: None,
             broken: 0,
+            empty: 0,
+            puts: 0,
+            led: false,
             events: vec![],
             failed: false,
             dropped: None,
+            seen_here: None,
+            called: None,
+            found: vec![],
+            glances: 0,
             noted: std::collections::HashSet::new(),
             told: false,
             written: false,
+            stands: false,
+            held: false,
+            unseen: false,
             closing: false,
             settled: 0,
             turn: None,
             work: flow::Work::default(),
             queries: vec![],
             familiar: None,
+            opened: 0,
             began: std::time::Instant::now(),
             waited: Duration::ZERO,
         }
@@ -617,6 +743,19 @@ impl<H: Host + Checkpoints + 'static> RunService<H> {
     /// Also available when an uncertain effect blocks continuation.
     pub async fn history(&self, key: Key) -> Result<Vec<Activity>> {
         Ok(self.progress(key).await?.1)
+    }
+
+    pub async fn talk(&self, key: Key) -> Result<Talk> {
+        let saved = self.load(key).await?;
+        Ok(Talk {
+            words: saved.request.words,
+            beside: saved.request.beside,
+            aside: saved.request.aside,
+            said: saved.corrections,
+            asks: saved.asks,
+            did: saved.did,
+            page: saved.chat.page,
+        })
     }
 
     /// The step of the plan each search serves, counted from 0.
@@ -659,13 +798,24 @@ impl<H: Host + Checkpoints + 'static> RunService<H> {
         let item = card(&self.product, scope, s.card).await?;
         let state = self.answered(scope, s.card).await?;
         earlier.cards.push(s.card);
-        earlier.private |= state.private_outline
-            || state.request.workspace
-            || state.chosen().next().is_some()
-            || !state.request.workflows.is_empty()
-            || state.earlier.private
-            || state.visited();
-        let words = state.written()?;
+        earlier.private |= state.given();
+        for (title, url) in state.seen_until_now() {
+            let known = earlier.seen.iter().any(|(_, u)| *u == url);
+            if !known && earlier.seen.len() < MAX_EARLIER_SEEN {
+                earlier.seen.push((title, url));
+            }
+        }
+        let mut words = state.written()?;
+        for did in state.did.iter().filter(|did| did.done) {
+            let undone = if did.undone { ", taken back since" } else { "" };
+            let titles = did.things.iter().map(|t| t.title.as_str());
+            let titles = titles.collect::<Vec<_>>().join(", ");
+            let line = format!("(You did: {}: {titles}{undone})\n", did.says);
+            if words.len() + line.len() < MAX_EARLIER_WORDS {
+                words.push_str(&line);
+            }
+        }
+        earlier.known.carries(state.chat.known.clone(), &words);
         if !safe(&words, MAX_EARLIER_WORDS) {
             return Ok(());
         }
@@ -705,7 +855,9 @@ impl<H: Host + Checkpoints + 'static> RunService<H> {
         let outputs = state.answer.render(&state.sources, &state.request.words)?;
         Ok(Document {
             request: state.request.words,
+            asks: state.asks,
             answer: state.answer,
+            road: state.road,
             sources: state.sources,
             outputs,
         })
@@ -735,6 +887,17 @@ impl<H: Host + Checkpoints + 'static> RunService<H> {
     /// Take over a saved generation explicitly. A pending question has no
     /// surviving capability. A dispatched write needs host reconciliation.
     pub async fn resume(&self, key: Key) -> Result<Run<H>> {
+        self.wake(key, None).await
+    }
+
+    /// Goes on with what it asked before it began, or with a finished answer
+    /// that they changed something about. That one changes where it stands.
+    pub async fn reply(&self, key: Key, words: String) -> Result<Run<H>> {
+        require(safe(&words, 2048) && !words.trim().is_empty())?;
+        self.wake(key, Some(words)).await
+    }
+
+    async fn wake(&self, key: Key, reply: Option<String>) -> Result<Run<H>> {
         let scope = key.scope();
         // Recovery can have paused the task after the last checkpoint. Take
         // the base before validation so concurrent changes still conflict.
@@ -755,15 +918,15 @@ impl<H: Host + Checkpoints + 'static> RunService<H> {
                 && task.context.workspace == scope.workspace,
         )?;
         let state = self.load(key).await?;
-        require(
-            task.context.cards
-                == state
-                    .request
-                    .selected
-                    .iter()
-                    .map(|s| s.card)
-                    .collect::<Vec<_>>(),
-        )?;
+        // The question it follows may stand behind what it was asked of.
+        let asked = state.request.selected.iter().map(|s| s.card);
+        let asked = asked.collect::<Vec<_>>();
+        let behind = task.context.cards.strip_prefix(&asked[..]);
+        require(behind.is_some_and(|rest| match rest {
+            [] => true,
+            [one] => Some(*one) == state.request.after,
+            _ => false,
+        }))?;
         require(
             card(&self.product, scope, state.agent).await?.kind == CardKind::AgentSession(key.run),
         )?;
@@ -778,7 +941,29 @@ impl<H: Host + Checkpoints + 'static> RunService<H> {
         if !run.state.plan.is_empty() {
             run.events.push(Event::Plan(run.state.plan.clone()));
         }
-        if task.state.closed() {
+        let waits = run.state.asks.as_ref().is_some_and(Asks::waits);
+        if let Some(words) = reply.as_ref().filter(|_| waits) {
+            // Their answer to what it asked before it began.
+            require(!task.state.closed() && !run.state.status.closed())?;
+            if let Some(asks) = &mut run.state.asks {
+                asks.said = Some(words.clone());
+                run.events.push(Event::Asks(asks.clone()));
+            }
+            run.take_in(words.clone());
+            run.log(Activity::Corrected);
+            run.save().await?;
+            run.status(TaskState::Running).await?;
+        } else if let Some(words) = reply {
+            require(task.state == TaskState::Done && run.state.status == TaskState::Done)?;
+            require(run.state.card.is_some() && !run.state.chat.messages.is_empty())?;
+            if run.state.corrections.len() >= 16 || run.state.record.len() > ROUND {
+                return Err(Error::Capacity);
+            }
+            run.take_reply(words)?;
+            run.log(Activity::Corrected);
+            run.save().await?;
+            run.status(TaskState::Running).await?;
+        } else if task.state.closed() {
             if task.state != run.state.status {
                 run.state.status = task.state;
                 run.log(if task.state == TaskState::Done {
@@ -788,7 +973,8 @@ impl<H: Host + Checkpoints + 'static> RunService<H> {
                 });
             }
         } else {
-            require(!run.state.status.closed())?;
+            // Without their answer there is nothing to go on with.
+            require(!waits && !run.state.status.closed())?;
             run.state.answer.clear_pause();
             run.log(Activity::Continued);
             run.save().await?;
@@ -799,6 +985,15 @@ impl<H: Host + Checkpoints + 'static> RunService<H> {
     }
 }
 
+/// Whether what is kept here is a question that waits for the person.
+pub fn asks(kept: &[u8]) -> bool {
+    #[derive(Deserialize)]
+    struct Kept {
+        asks: Option<Asks>,
+    }
+    serde_json::from_slice::<Kept>(kept).is_ok_and(|k| k.asks.is_some_and(|a| a.waits()))
+}
+
 /// What the person asks of work under way.
 pub enum Command {
     Pause,
@@ -807,15 +1002,80 @@ pub enum Command {
     Decide(ResourceId, bool),
 }
 #[derive(Clone)]
-pub struct Control(mpsc::Sender<Command>);
-impl Control {
-    /// For work that something other than a run carries out.
-    pub fn channel() -> (Self, mpsc::Receiver<Command>) {
-        let (send, asks) = mpsc::channel(16);
-        (Self(send), asks)
+pub struct Control {
+    send: mpsc::Sender<Command>,
+    interrupt: watch::Sender<Option<Halt>>,
+}
+
+#[derive(Clone, Copy)]
+enum Halt {
+    Pause,
+    Stop,
+}
+impl Halt {
+    fn command(self) -> Command {
+        match self {
+            Self::Pause => Command::Pause,
+            Self::Stop => Command::Stop,
+        }
     }
-    fn send(&self, c: Command) -> Result<()> {
-        self.0.try_send(c).map_err(|e| {
+}
+
+// Stopping has its own slot. It must outrank even a full queue of earlier
+// instructions, including an approval that has not been dispatched.
+pub struct Commands {
+    input: mpsc::Receiver<Command>,
+    halt: watch::Receiver<Option<Halt>>,
+}
+impl Commands {
+    fn interruption(&self) -> Option<Command> {
+        self.halt.borrow().map(Halt::command)
+    }
+    fn try_recv(&mut self) -> Option<Command> {
+        self.interruption().or_else(|| self.input.try_recv().ok())
+    }
+    pub async fn recv(&mut self) -> Option<Command> {
+        tokio::select! {
+            biased;
+            halt = self.halt.wait_for(Option::is_some) => halt.ok()?.map(Halt::command),
+            next = self.input.recv() => next,
+        }
+    }
+}
+impl Control {
+    /// Runs and outside programs must both hear Stop before any queued yes.
+    pub fn channel() -> (Self, Commands) {
+        Self::bounded(16)
+    }
+    fn bounded(capacity: usize) -> (Self, Commands) {
+        let (send, input) = mpsc::channel(capacity);
+        let (interrupt, halt) = watch::channel(None);
+        (Self { send, interrupt }, Commands { input, halt })
+    }
+    pub fn stopping(&self) -> bool {
+        self.interrupt.borrow().is_some()
+    }
+    fn halt(&self, halt: Halt) -> Result<()> {
+        if self.interrupt.is_closed() {
+            return Err(Error::Stale);
+        }
+        self.interrupt.send_if_modified(|current| {
+            if matches!(current, Some(Halt::Stop)) {
+                return false;
+            }
+            *current = Some(halt);
+            true
+        });
+        Ok(())
+    }
+    pub(crate) fn send(&self, c: Command) -> Result<()> {
+        match c {
+            Command::Pause => return self.halt(Halt::Pause),
+            Command::Stop => return self.halt(Halt::Stop),
+            _ if self.stopping() => return Err(Error::Stale),
+            _ => {}
+        }
+        self.send.try_send(c).map_err(|e| {
             if matches!(e, mpsc::error::TrySendError::Full(_)) {
                 Error::Capacity
             } else {
@@ -848,6 +1108,8 @@ enum Pending {
     Offer(Offer),
     /// Pages to open in their own session.
     Pages(Vec<String>),
+    /// To be done in the browser itself.
+    Here(Vec<hands::Step>),
 }
 
 pub struct Run<H> {
@@ -857,18 +1119,39 @@ pub struct Run<H> {
     actions: Vec<Offer>,
     pending: Option<(ResourceId, Pending)>,
     events: Vec<Event>,
-    send: mpsc::Sender<Command>,
-    recv: mpsc::Receiver<Command>,
+    control: Control,
+    recv: Commands,
     failed: bool,
     /// How often the line to the model broke while it wrote.
     broken: u8,
+    /// How often nothing was left of what it wrote.
+    empty: u8,
+    /// What others wrote was there when it was last asked what to do next.
+    led: bool,
+    /// How often it did something in the browser after its time to look.
+    puts: u8,
     /// What the last publish left out, told to the lead next turn.
     dropped: Option<String>,
+    /// What was seen of theirs, for the one who asked.
+    seen_here: Option<serde_json::Value>,
+    /// What the lead would call this work, should it become any.
+    called: Option<String>,
+    /// What was taken from each page for the person to see, so that no two
+    /// of them say the same.
+    found: Vec<(Citation, String)>,
+    /// How many pages were looked at for that.
+    glances: usize,
     /// Blocks already told what was left out of them; telling twice only
     /// starts a loop of republishing.
     noted: std::collections::HashSet<u16>,
     told: bool,
     written: bool,
+    /// They see what this turn writes. It is neither taken back nor changed.
+    stands: bool,
+    /// What it writes is not shown before all of it is there.
+    held: bool,
+    /// The page is written and waits for a second look before they see it.
+    unseen: bool,
     /// The answer is written; only a second look at it is still on its way.
     closing: bool,
     /// How much of the reply being written is on the page already.
@@ -878,6 +1161,8 @@ pub struct Run<H> {
     /// What was searched for, which also says what matters on a page.
     queries: Vec<String>,
     familiar: Option<Vec<String>>,
+    /// Results that were opened in a browser so far.
+    opened: u8,
     began: std::time::Instant,
     waited: Duration,
 }
@@ -887,7 +1172,7 @@ impl<H: Host + Checkpoints + 'static> Run<H> {
         self.state.key
     }
     pub fn control(&self) -> Control {
-        Control(self.send.clone())
+        self.control.clone()
     }
     pub fn answer(&self) -> &Answer {
         &self.state.answer
@@ -906,6 +1191,19 @@ impl<H: Host + Checkpoints + 'static> Run<H> {
     }
     pub fn status_now(&self) -> TaskState {
         self.state.status
+    }
+    /// It asked them something and does nothing before they answer.
+    pub fn waits(&self) -> bool {
+        self.state.status == TaskState::NeedsYou
+            && self.state.asks.as_ref().is_some_and(Asks::waits)
+    }
+    /// Whether it may still ask: before it looked at anything, and once.
+    fn may_ask(&self) -> bool {
+        self.state.asks.is_none()
+            && self.state.corrections.is_empty()
+            && self.state.searches() == 0
+            && self.pages() == 0
+            && !self.stands
     }
     pub fn outputs(&self) -> Result<BTreeMap<u16, Output>> {
         self.state
@@ -937,10 +1235,19 @@ impl<H: Host + Checkpoints + 'static> Run<H> {
         Ok(())
     }
     async fn submit(&mut self, intent: Intent) -> Result<Operation> {
-        let op = self
-            .product
-            .submit(self.key().scope(), self.state.revision, intent)
-            .await?;
+        let scope = self.key().scope();
+        // What only comes beside a card takes nothing from whoever changed
+        // that card meanwhile.
+        let adds = matches!(intent, Intent::Open { .. } | Intent::Connect { .. });
+        let mut base = self.state.revision;
+        let mut left = if adds { MOST_ANEW } else { 0 };
+        let op = loop {
+            match self.product.submit(scope, base, intent.clone()).await {
+                Err(zephium_core::product::Error::Conflict) if left > 0 => left -= 1,
+                done => break done?,
+            }
+            base = self.product.snapshot(scope).await?.revision;
+        };
         self.state.revision = op.revision;
         Ok(op)
     }
@@ -1063,12 +1370,69 @@ impl<H: Host + Checkpoints + 'static> Run<H> {
         Ok(changes(&old, self.answer(), &before, &after))
     }
 
+    /// What the person changes in the answer themselves. Nothing is read or
+    /// written anew for it.
+    pub async fn by_hand(&mut self, hand: &Hand) -> Result<()> {
+        require(!self.failed && !self.state.dispatching && self.state.status.closed())?;
+        let mut answer = self.state.answer.clone();
+        answer.by_hand(hand)?;
+        answer.refresh(&self.state.sources, &self.state.request.words)?;
+        let old = std::mem::replace(&mut self.state.answer, answer);
+        self.failed = true;
+        if let Err(e) = self.save().await {
+            self.state.answer = old;
+            return Err(e);
+        }
+        self.failed = false;
+        Ok(())
+    }
+
+    /// The last so many things it did were taken back.
+    pub async fn undone(&mut self, many: usize) -> Result<()> {
+        require(!self.failed && !self.state.dispatching && self.state.status.closed())?;
+        hands::undone(&mut self.state.did, many);
+        self.failed = true;
+        self.save().await?;
+        self.failed = false;
+        Ok(())
+    }
+
+    /// The person changes the way there, or starts it as it stands.
+    pub async fn on_road(&mut self, change: Travel) -> Result<()> {
+        require(!self.failed && !self.state.dispatching && self.state.status.closed())?;
+        let scope = self.key().scope();
+        let mut road = self.state.road.clone().ok_or(Error::Missing)?;
+        for (at, doer) in change.give.iter().flat_map(|(all, doer)| {
+            let doer = std::iter::repeat(doer);
+            all.iter().copied().zip(doer)
+        }) {
+            road.give(at, doer.clone())?;
+            if let Some(task) = road.tasks.get(at).copied() {
+                let assignment = road.legs[at].step.assignment.clone();
+                let base = self.product.snapshot(scope).await?.revision;
+                let edit = CanvasEdit::Planner(PlannerEdit::Assign(task, assignment));
+                self.product.edit(scope, base, edit).await?;
+            }
+        }
+        if change.begin {
+            require(road.ready())?;
+            road.begin(&self.product, scope).await?;
+        }
+        self.state.road = Some(road);
+        self.failed = true;
+        self.save().await?;
+        self.failed = false;
+        Ok(())
+    }
+
     pub async fn advance(&mut self, model: &LeadModel) -> Result<Vec<Event>> {
         require(!self.failed && !self.state.dispatching)?;
-        if !self.events.is_empty() {
+        if !self.events.is_empty() && self.recv.interruption().is_none() {
             return Ok(std::mem::take(&mut self.events));
         }
-        require(!self.state.status.closed())?;
+        require(
+            !self.state.status.closed() && self.state.status != TaskState::Waiting && !self.waits(),
+        )?;
         // A dropped future must be resumed from the journal, never re-polled
         // as a new call on the same live owner.
         self.failed = true;
@@ -1155,6 +1519,13 @@ impl<H: Host + Checkpoints + 'static> Run<H> {
                     CardKind::Objective(_) => "objective",
                     CardKind::Artifact { .. } => "artifact",
                 };
+                if !title.is_empty() {
+                    let own = !matches!(
+                        c.kind,
+                        CardKind::Page(_) | CardKind::Search(_) | CardKind::Answer(_)
+                    );
+                    self.state.chat.known.sees(title, own);
+                }
                 let mut item = json!({"name":title,"kind":kind});
                 let read = self.state.sources.iter().position(|s| s.card == c.id);
                 if let Some(index) = read {
@@ -1201,6 +1572,7 @@ impl<H: Host + Checkpoints + 'static> Run<H> {
         if share {
             let name = &canvas.workspace.name;
             if safe(name, 160) && !name.contains("://") {
+                self.state.chat.known.sees(name, true);
                 outline["name"] = json!(name);
             }
             let library = self
@@ -1222,6 +1594,7 @@ impl<H: Host + Checkpoints + 'static> Run<H> {
                 } else {
                     "Workspace memory"
                 };
+                self.state.chat.known.sees(label, true);
                 knowledge.push(json!({"id":k.page.id,"name":label}));
             }
             self.state.private_outline |= !cards.is_empty()
@@ -1231,6 +1604,11 @@ impl<H: Host + Checkpoints + 'static> Run<H> {
                     && !name.is_empty()
                     && self.state.named.as_ref() != Some(name);
             outline["knowledge"] = json!(knowledge);
+        }
+        for own in &personal {
+            let when = own.instructions.trim().lines().next().unwrap_or_default();
+            self.state.chat.known.sees(&own.name, true);
+            self.state.chat.known.sees(when, true);
         }
         let mut skills = skills::index(&personal);
         if let Some(list) = skills.as_array_mut() {
@@ -1244,9 +1622,17 @@ impl<H: Host + Checkpoints + 'static> Run<H> {
         Ok(outline)
     }
 
+    /// What was done since they last asked. A reply to a finished answer has
+    /// as much room as a question.
+    fn round(&self) -> &[Activity] {
+        let record = &self.state.record;
+        let done = record.iter().rposition(|a| *a == Activity::Finished);
+        done.map_or(record, |at| &record[at + 1..])
+    }
+
     /// Whether looking further is over: what is known now has to do.
     fn spent(&self) -> bool {
-        let cost = self.state.record.iter().fold(0u32, |sum, a| match a {
+        let cost = self.round().iter().fold(0u32, |sum, a| match a {
             Activity::Model(usage) => sum.saturating_add(usage.cost_micro_usd),
             _ => sum,
         });
@@ -1258,7 +1644,7 @@ impl<H: Host + Checkpoints + 'static> Run<H> {
         let mut calls = 0;
         let mut tokens = 0u32;
         let mut cost = 0u32;
-        for activity in &self.state.record {
+        for activity in self.round() {
             if let Activity::Model(usage) = activity {
                 calls += 1;
                 cost = cost.saturating_add(usage.cost_micro_usd);
@@ -1294,11 +1680,12 @@ impl State {
         key: Key,
         request: Request,
         agent: CardId,
-        earlier: Earlier,
+        mut earlier: Earlier,
         sources: Vec<Source>,
         issued: Revision,
         revision: Revision,
     ) -> Self {
+        let known = std::mem::take(&mut earlier.known);
         Self {
             version: 1,
             key,
@@ -1322,16 +1709,20 @@ impl State {
             answer: Answer::default(),
             card: None,
             plan: vec![],
+            road: None,
             corrections: vec![],
+            _asked: Default::default(),
+            asks: None,
             learned: vec![],
             status: TaskState::Running,
             dispatching: false,
             revision,
             refusal: None,
-            chat: Default::default(),
+            chat: conversation::Conversation::knowing(known),
             draft: None,
             guides: vec![],
             recalled: vec![],
+            did: vec![],
             private_outline: false,
             named: None,
             tried: vec![],

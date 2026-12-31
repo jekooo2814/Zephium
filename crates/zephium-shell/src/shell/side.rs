@@ -54,6 +54,9 @@ pub enum Renaming {
 }
 
 pub struct SideState {
+    /// Apps by their place, and what a picture says of them.
+    #[cfg(test)]
+    pub(super) pretends: Vec<(usize, &'static str)>,
     pub renaming: Option<(Renaming, Entity<InputState>, gpui::Subscription)>,
     sound: Arc<std::collections::BTreeMap<ResourceId, bool>>,
     pub(super) layer: Entity<SideLayer>,
@@ -115,6 +118,8 @@ impl SideState {
         let owner = cx.weak_entity();
         let layer = cx.new(|_| SideLayer(owner));
         Self {
+            #[cfg(test)]
+            pretends: Vec::new(),
             renaming: None,
             sound: Default::default(),
             layer,
@@ -149,6 +154,17 @@ pub(super) fn workspace_key(id: WorkspaceId) -> RowKey {
 
 pub(super) fn card_key(id: CardId) -> RowKey {
     RowKey::Item(OutlineKey::Record(super::canvas_id(id)))
+}
+
+/// "(3) Inbox": how a page says that something new is in it.
+fn counts(title: &str) -> bool {
+    let inside = title
+        .split_once('(')
+        .and_then(|(_, rest)| rest.split_once(')'));
+    inside.is_some_and(|(n, _)| {
+        let n = n.trim_end_matches('+');
+        (1..=3).contains(&n.len()) && n.bytes().all(|b| b.is_ascii_digit())
+    })
 }
 
 impl Shell {
@@ -187,6 +203,19 @@ impl Shell {
             .enumerate()
             .map(|(i, app)| {
                 let site = crate::media::site(&app.url);
+                let pages = self.store.state.canvas.app_pages.iter();
+                let mut pages = pages.filter(|p| p.app == app.id);
+                let selected = self
+                    .open_page_id()
+                    .and_then(|id| self.store.state.canvas.app(id))
+                    .is_some_and(|p| p.app == app.id);
+                // What it told while the person was elsewhere, or counts in
+                // its own title.
+                let told = self
+                    .page_notices
+                    .iter()
+                    .any(|row| Some(row.site()) == site.as_deref());
+                let news = !selected && (told || pages.any(|p| p.open && counts(&p.title)));
                 SidebarApp {
                     shortcut: if i < 8 {
                         self.keys_of(&format!("tab.select.{}", i + 1))
@@ -207,10 +236,7 @@ impl Shell {
                         },
                         |picture| self.app_icon(app.id, picture),
                     ),
-                    selected: self
-                        .open_page_id()
-                        .and_then(|id| self.store.state.canvas.app(id))
-                        .is_some_and(|p| p.app == app.id),
+                    selected,
                     open: self
                         .store
                         .state
@@ -218,11 +244,32 @@ impl Shell {
                         .app_pages
                         .iter()
                         .any(|p| p.app == app.id && p.open),
-                    sound: sound.get(&app.id) == Some(&true),
+                    sound: sound.get(&app.id) == Some(&true)
+                        && !self
+                            .store
+                            .state
+                            .canvas
+                            .app_pages
+                            .iter()
+                            .any(|p| p.app == app.id && p.muted),
                     key: u128::from_be_bytes(app.id.bytes()),
-                    news: false,
+                    news,
                 }
             });
+        #[cfg(test)]
+        let apps = apps.map(|mut app| {
+            let at = self.store.state.places.apps.iter();
+            let at = at.map(|a| u128::from_be_bytes(a.id.bytes()));
+            let at = at.enumerate().find(|(_, key)| *key == app.key);
+            for (n, says) in &self.side.pretends {
+                if at.is_some_and(|(i, _)| i == *n) {
+                    app.open |= matches!(*says, "open" | "front");
+                    app.selected |= *says == "front";
+                    app.news |= *says == "news";
+                }
+            }
+            app
+        });
         apps.collect()
     }
 
@@ -246,47 +293,54 @@ impl Shell {
         run: Option<RunState>,
     ) -> SidebarRow {
         let here = Some(workspace.id) == self.workspace();
-        let day = workspace.day;
-        let lead = if day.is_some() {
+        let day = workspace.day.filter(|_| !self.store.link.private);
+        let lead = if workspace.day.is_some() && day.is_none() {
+            Lead::Sign(Sign::Private)
+        } else if day.is_some() {
             Lead::Sign(Sign::Today)
         } else {
             self.workspace_lead(workspace, &name)
         };
         let mut row = SidebarRow::new(workspace_key(workspace.id), name, lead);
-        row.moves = day.is_none();
-        row.described = day.is_none() && workspace.name.is_empty();
+        row.moves = workspace.day.is_none();
+        row.described = workspace.day.is_none() && workspace.name.is_empty();
         row.strong = here;
         row.run = run;
         row.end = day.and_then(|day| short_day(&day.to_string()));
         row
     }
 
-    /// The rows of what lies in a workspace of this name.
-    fn outline_rows(&self, ids: &[CardId], within: &SharedString) -> Vec<SidebarRow> {
+    /// Everything the workspace in front holds, in its order. A program from
+    /// outside is here while it works; what it left stands for itself. An agent
+    /// that was put away, or that another went on from, is not here.
+    fn outline_rows(&self, ids: &[CardId]) -> Vec<SidebarRow> {
         let canvas = &self.store.state.canvas;
-        let cards = (ids.len() > outline::SHORT).then(|| {
-            canvas
-                .cards
-                .iter()
-                .map(|c| (c.id, c.as_ref()))
-                .collect::<HashMap<_, _>>()
-        });
+        let cards = canvas.cards.iter().map(|c| (c.id, c.as_ref()));
+        let cards: HashMap<_, _> = cards.collect();
         ids.iter()
+            .filter(|id| !self.working.away.contains(id))
             .filter_map(|&id| {
-                let card = canvas.run_cards.get(&id).or_else(|| match &cards {
-                    Some(index) => index.get(&id).copied(),
-                    None => canvas.card(id),
-                })?;
+                let card = canvas.run_cards.get(&id);
+                if card.is_some_and(|card| self.is_of_chat(card)) {
+                    return None;
+                }
+                let card = card.or_else(|| cards.get(&id).copied())?;
+                // A program that only looked has nothing to show. What it left
+                // stands for itself.
+                if self.is_visit(id) && !self.working.rows.contains_key(&id) {
+                    return None;
+                }
                 let mut row = self.card_row(card);
                 row.moves = true;
-                // The name stands right above it.
-                if row.name == *within
-                    && matches!(card.kind, CardKind::Page(_))
-                    && let Some(site) = self.store.address(id).and_then(crate::media::site_name)
-                {
-                    row.name = site.into();
-                }
-                if let CardKind::AgentSession(run) = card.kind {
+                if let Some(told) = self.working.rows.get(&id) {
+                    row.kind = "coding agent";
+                    row.name = told.name.clone();
+                    row.described = false;
+                    row.lead = Lead::Maker(told.maker);
+                    row.run = told.run;
+                    row.end = told.end.clone();
+                    row.chosen = self.working.chosen == Some(id);
+                } else if let CardKind::AgentSession(run) = card.kind {
                     row.kind = "agent";
                     let state = self
                         .running
@@ -336,19 +390,35 @@ impl Shell {
         // itself again.
         let lead = match run.filter(|run| *run != RunState::Done) {
             Some(run) => creature::leads(run),
+            None if face.is_some_and(|f| f.pdf) => Lead::Sign(Sign::Pdf),
             None => board
                 .icon(id, site.as_deref())
                 .map_or(Lead::Sign(card_sign(&card.kind)), Lead::Picture),
         };
-        let name = if self.store.unsaved(card) {
+        let name = if self.store.unsaved_edits(card) {
             format!("Unsaved · {title}")
         } else {
             title
         };
         let mut row = SidebarRow::new(card_key(id), name, lead);
         row.described = described;
-        if self.page_state(id).is_some_and(|p| p.audible) {
-            row.lead = Lead::Sign(Sign::Sound);
+        if let Some(address) = self.store.address(id) {
+            row.address = address.to_owned().into();
+        }
+        row.indicators = super::capture::signs(self.page_devices(id));
+        if self.shown_card() != Some(id)
+            && let Some(line) = board.interruptions.get(&id)
+        {
+            row.name = line.words.into();
+            row.described = false;
+        }
+        if let Some(page) = self.page_state(id).filter(|p| p.audible) {
+            let sign = if page.muted {
+                Sign::SoundOff
+            } else {
+                Sign::Sound
+            };
+            row.lead = Lead::Sign(sign);
         }
         row.kind = match card.kind {
             CardKind::Page(_) => "page",
@@ -367,29 +437,37 @@ impl Shell {
         let places = &self.store.state.places;
         let runs = self.workspace_runs();
         let selection = &self.side.selection;
-        let active = self.front_card().or_else(|| {
-            selection
-                .focus
-                .filter(|id| selection.ids.contains(id))
-                .map(CardId::from)
-        });
         let rows = self.workspace_names().map(|(workspace, name)| {
             let run = runs.get(&workspace.id).copied();
             let mut row = self.workspace_row(workspace, name, run);
             if Some(workspace.id) == self.workspace() {
-                self.fill_outline(&mut row, workspace.id, active);
+                self.fill_outline(&mut row, workspace.id);
                 for child in &mut row.inside {
                     if let RowKey::Item(OutlineKey::Record(id)) = child.key {
-                        child.selected = self.place == Place::Canvas && selection.ids.contains(&id);
-                        child.chosen = self.front_card() == Some(id.into());
+                        // Whoever is spoken to stands out, not what was
+                        // chosen for it to be given.
+                        let spoken = self.working.chosen;
+                        child.selected = self.place == Place::Canvas
+                            && spoken.is_none()
+                            && selection.ids.contains(&id);
+                        child.chosen =
+                            self.front_card() == Some(id.into()) || spoken == Some(id.into());
                     }
+                }
+                // Whoever works here tells it with its own row.
+                if !row.inside.is_empty() {
+                    row.run = None;
                 }
                 self.join_rows(&mut row.inside);
             }
             row
         });
         let mut rows: Vec<_> = rows.collect();
-        self.distinguish(&mut rows, &places.active);
+        outline::distinguish(&mut rows, &places.active);
+        // A private window begins with nothing, so it lists nothing.
+        if self.store.link.private && rows.len() == 1 && self.cards().is_empty() {
+            rows.clear();
+        }
         let space = places
             .spaces
             .iter()
@@ -397,6 +475,7 @@ impl Shell {
         let current = self.workspace();
         let keyboard = self.side.focus.is_focused(window) && window.last_input_was_keyboard();
         let mut model = SidebarModel {
+            width: Some(self.tools.width()),
             // The person's apps stay with the person.
             apps: if self.store.link.private {
                 Vec::new()
@@ -458,12 +537,19 @@ impl Shell {
         }
     }
 
-    /// Who is at work, or waits: the first few of them.
+    /// Who is at work, or waits, outside the workspace that is open: the first
+    /// few of them. In this one they stand in the list.
     fn at_work(&self, cx: &Context<Self>) -> Vec<AnyElement> {
         const MOST: usize = 3;
+        // The agent's own place says it while it is open.
+        if self.aside_out() {
+            return vec![];
+        }
         let tasks = self.places.tasks.tasks.iter();
+        let here = self.workspace();
         let mut runs: Vec<_> = tasks
             .filter(|t| t.run && matches!(t.state, TaskState::Running | TaskState::Waiting))
+            .filter(|t| here.is_none() || t.workspace.as_ref().map(|w| w.0) != here)
             .collect();
         runs.sort_by_key(|t| t.state != TaskState::Waiting);
         runs.into_iter()
@@ -473,6 +559,30 @@ impl Shell {
     }
 
     /// One piece of an agent's work: how it stands, and the way to it.
+    /// When it ended, where only that tells it from another run that reads
+    /// the same.
+    pub(super) fn twin_when(&self, task: &TaskRow) -> SharedString {
+        fn line(task: &TaskRow) -> Option<&SharedString> {
+            task.outcome.as_ref().map(|o| &o.line)
+        }
+        let when = |task: &TaskRow| task.outcome.as_ref().and_then(|o| o.when.clone());
+        let Some(own) = when(task) else {
+            return SharedString::default();
+        };
+        let twin = self.places.tasks.tasks.iter().any(|other| {
+            other.run
+                && other.id != task.id
+                && other.title == task.title
+                && other.detail == task.detail
+                && line(other) == line(task)
+                && when(other).as_ref() != Some(&own)
+        });
+        match twin {
+            true => own,
+            false => SharedString::default(),
+        }
+    }
+
     pub(super) fn work_row(
         &self,
         role: &'static [u8; 4],
@@ -497,6 +607,7 @@ impl Shell {
             task.title.clone(),
             about,
         )
+        .when(self.twin_when(task))
         .on_press(self.on_shell(cx, move |s, window, cx| {
             s.place_intent(PlaceIntent::OpenTask(id), window, cx)
         }))
@@ -553,8 +664,11 @@ impl Shell {
             RowKey::Item(_) => None,
         });
         let space_editor = self.editor(Renaming::Space(self.store.state.places.space), cx);
-        let download = self
-            .downloads_line(cx)
+        // The list says it all where it is open.
+        let listed = self.places.open == Some(super::places::Panel::Downloads);
+        let download = (!listed)
+            .then(|| self.downloads_line(cx))
+            .flatten()
             .map(|line| line.set_in().into_any_element());
         let marks = self.space_marks(cx);
         let over_apps = (download.is_some() || marks.is_some()).then(|| {
@@ -578,6 +692,18 @@ impl Shell {
             .focus(&self.side.focus);
         div()
             .size_full()
+            .on_drop(cx.listener(|s, paths: &gpui::ExternalPaths, window, cx| {
+                // The list overlays the canvas. A session behind it is not the recipient.
+                let at = s.drop_world(window.mouse_position(), cx);
+                let files = paths
+                    .paths()
+                    .iter()
+                    .take(16)
+                    .filter(|path| zephium_host::documents::pdf(path))
+                    .cloned()
+                    .collect();
+                s.drop_files_at(files, at, window, cx);
+            }))
             .child(self.track_pointer(cx))
             .child(sidebar)
             .into_any_element()
@@ -701,7 +827,7 @@ impl Shell {
                 self.switch_workspace(id.into(), window, cx);
                 self.side.focus.focus(window, cx);
             }
-            RowKey::Item(OutlineKey::Slot(_)) => self.fold_row(key, cx),
+            RowKey::Item(OutlineKey::Slot(_)) => {}
             RowKey::Item(OutlineKey::Record(id)) => {
                 let id = CardId::from(id);
                 let keys = window.modifiers();
@@ -715,6 +841,14 @@ impl Shell {
                         cx.notify();
                     });
                     self.side.focus.focus(window, cx);
+                } else if self.working.rows.contains_key(&id) {
+                    self.go_back(window, cx);
+                    if clicks >= 2 {
+                        self.open_whole(id, None, window, cx);
+                    } else {
+                        self.choose_session(Some(id), window, cx);
+                        self.show_session(id, cx);
+                    }
                 } else if self.run_cards().contains_key(&id) {
                     self.go_back(window, cx);
                     self.face_answer(cx);
@@ -864,6 +998,9 @@ impl Shell {
         match key {
             RowKey::Workspace(w) => self.remove_workspace(w.into(), window, cx),
             RowKey::Item(OutlineKey::Slot(_)) => {}
+            RowKey::Item(OutlineKey::Record(id)) if self.working.knows(id.into()) => {
+                self.put_away(id.into(), cx);
+            }
             RowKey::Item(OutlineKey::Record(id)) if self.card(id.into()).is_none() => {}
             RowKey::Item(OutlineKey::Record(id)) => {
                 let id = CardId::from(id);
@@ -938,7 +1075,7 @@ pub(super) fn run_state(now: &super::answer::Now) -> RunState {
         Now::Working(_) | Now::Stopping => RunState::Working(Turning::Going),
         Now::Stopped(_) => RunState::Stopped,
         Now::Failed { .. } => RunState::Failed,
-        Now::NotSetUp | Now::NeedsPage(_) => RunState::Waiting,
+        Now::NotSetUp | Now::NeedsPage(_) | Now::Asks(_) => RunState::Waiting,
         Now::Done(_) => RunState::Done,
     }
 }

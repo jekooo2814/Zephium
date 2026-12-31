@@ -1137,6 +1137,7 @@ fn run_worker(
     let mut persistent = cache
         .as_ref()
         .and_then(|cache| PersistentArtifactCache::open(cache).ok());
+    drop(cache);
     let mut artifacts = ArtifactCache::new(catalog);
     let mut prepared: Option<([u8; 32], ArtifactCache)> = None;
 
@@ -1630,6 +1631,10 @@ fn complete_job(
         return;
     }
     let outcome = if !job.config.enabled {
+        #[cfg(all(windows, feature = "runtime"))]
+        if let Some(cache) = persistent.as_ref() {
+            cache.config.discard_startup();
+        }
         BlockerCompileOutcome::Compiled(allow_all.clone())
     } else {
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -3158,13 +3163,18 @@ mod tests {
                 GetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_NORMAL,
             },
         };
+        // The worker lowers its priority before entering the loader. These waits
+        // guard against a stalled handshake on a busy machine. What matters is
+        // that shutdown raises the priority before we let the loader resume.
+        const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
         let worker = WorkerBlocker::start(StaticPolicyCatalog::empty()).unwrap();
         let (entered, waiting) = mpsc::sync_channel(1);
         let (resume, gate) = mpsc::sync_channel(1);
         let (done, result) = mpsc::sync_channel(1);
         let catalog = PolicyCatalog::deferred([2; 32], move || {
             entered.send(()).unwrap();
-            gate.recv_timeout(Duration::from_secs(5)).unwrap();
+            gate.recv_timeout(HANDSHAKE_TIMEOUT)
+                .expect("test did not release the parked loader");
             Ok(StaticPolicyCatalog::new(vec![PolicySource::new(
                 SourceId::new("candidate").unwrap(),
                 SourceFormat::Standard,
@@ -3185,7 +3195,9 @@ mod tests {
             ),
             CatalogReplacementDispatch::Scheduled
         );
-        waiting.recv_timeout(Duration::from_secs(2)).unwrap();
+        waiting
+            .recv_timeout(HANDSHAKE_TIMEOUT)
+            .expect("worker did not enter the deferred loader");
         assert_eq!(priority(), THREAD_PRIORITY_BELOW_NORMAL.0);
         worker.stop_preparation();
         assert_eq!(priority(), THREAD_PRIORITY_NORMAL.0);

@@ -2,8 +2,19 @@ use super::*;
 use serde_json::{json, Value};
 use tokio::{sync::mpsc, task::JoinSet};
 mod parts;
+pub(super) mod quote;
 pub(super) mod review;
 use zephium_core::work::{context::truncate, model::*};
+
+/// What they say now is to the work that goes on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum ToWork {
+    Changes,
+    Narrows,
+    Corrects,
+    AsksAnother,
+}
 
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
@@ -38,6 +49,9 @@ pub(super) enum Tool {
     Use {
         source: Citation,
         index: usize,
+        /// What it does for the person, told in their question.
+        #[serde(default)]
+        why: String,
     },
     Arrange {
         card: CardId,
@@ -54,7 +68,28 @@ pub(super) enum Tool {
         block: Block,
     },
     ProposePlan {
-        steps: Vec<PlanStep>,
+        steps: Vec<road::Proposed>,
+    },
+    AskPerson {
+        question: String,
+        answers: Vec<String>,
+    },
+    PutOnCanvas {},
+    LookHere {
+        r#in: Vec<hands::Shelf>,
+        #[serde(default)]
+        find: Vec<String>,
+        #[serde(default)]
+        days: Option<u16>,
+        #[serde(default)]
+        read: Vec<String>,
+    },
+    DoHere {
+        steps: Vec<hands::Asked>,
+    },
+    TellWork {
+        work: usize,
+        does: ToWork,
     },
     ProposeWatch {
         source: Citation,
@@ -86,6 +121,11 @@ impl Tool {
             Self::Workflow { .. } => "workflow",
             Self::Publish { .. } => "publish",
             Self::ProposePlan { .. } => "propose_plan",
+            Self::AskPerson { .. } => "ask_person",
+            Self::PutOnCanvas {} => "put_on_canvas",
+            Self::LookHere { .. } => "look_here",
+            Self::DoHere { .. } => "do_here",
+            Self::TellWork { .. } => "tell_work",
             Self::ProposeWatch { .. } => "propose_watch",
             Self::Learned { .. } => "learned",
             Self::Finish {} => "finish",
@@ -100,8 +140,12 @@ pub(super) struct Offered {
     pub results: bool,
     pub unnamed: bool,
     pub memories: bool,
+    /// Other work of theirs goes on beside this.
+    pub others: bool,
     /// A page that was read offers something to press or fill in.
     pub acts: bool,
+    /// A window of theirs is there to look and act in.
+    pub hands: bool,
     pub last: bool,
     pub stronger: bool,
 }
@@ -115,7 +159,12 @@ fn tools(offered: &Offered, request: &super::Request) -> Vec<WorkModelTool> {
             .as_object()
             .into_iter()
             .flat_map(|o| o.keys())
-            .filter(|k| !matches!(k.as_str(), "parent" | "step" | "pages"))
+            .filter(|k| {
+                !matches!(
+                    k.as_str(),
+                    "parent" | "step" | "pages" | "days" | "read" | "find"
+                )
+            })
             .collect::<Vec<_>>();
         tools.push(WorkModelTool {
             name: name.into(),
@@ -131,7 +180,7 @@ fn tools(offered: &Offered, request: &super::Request) -> Vec<WorkModelTool> {
     };
     add(
         "web_search",
-        "Search the public web and read the best results. One question per search, a few plain words. pages is how many to read: 1 or 2 to settle a fact, up to 8 to know a field. step says in the person's language and in a few words what this is to find out; they see it while you work.",
+        "Search the public web and read the best results. One question per search, a few plain words. pages is how many to read: 1 or 2 to settle a fact, 3 to compare or choose, more only for real work. step only when you search for several things: what this one finds, in the person's language, two to five words: \"What each costs\", or the name of the thing it is about. They see it while you work.",
         json!({"query":string,"step":string,"pages":{"type":"integer","minimum":1,"maximum":8}}),
     );
     if offered.results {
@@ -147,22 +196,50 @@ fn tools(offered: &Offered, request: &super::Request) -> Vec<WorkModelTool> {
         json!({"url":string}),
     );
     if !request.beside {
-        let mut doers = vec![json!("Person"), json!("Zephium")];
-        doers.extend(request.workflows.iter().map(|id| json!({"Workflow":id})));
-        add("propose_plan","When asked to plan work, offer one ordered list for approval. Use earlier zero-based indices for prerequisites. Set start_ms to null unless given a time. Nothing starts until accepted.",
-            json!({"steps":{"type":"array","maxItems":32,"items":{"type":"object","required":["title","assignment","after"],"properties":{
-                "title":string,"assignment":{"type":"object","properties":{"doer":{"enum":doers},"review":{"type":"boolean"},"start_ms":{"type":["integer","null"]}},"required":["doer","review","start_ms"]},
-                "after":{"type":"array","items":integer}}}}}));
+        // It stays offered once it is refused: other tools would mean that
+        // everything before them is read anew.
+        add(
+            "ask_person",
+            "Ask them one thing, alone and before anything else. Everything waits until they answer. Only where each answer would give them something else, and neither their words nor their canvas say it. Never for a day, a number of people, a budget or a taste: take the likeliest yourself. Never beside another call, and never a second time. question: short, as you would say it. answers: the two to four likeliest, one to six words each, each a whole answer you could go on with. They can also say it in their own words.",
+            json!({"question":string,"answers":{"type":"array","minItems":2,"maxItems":4,"items":string}}),
+        );
+    }
+    if offered.hands {
+        hands::tools(&mut add);
+    }
+    if offered.others {
+        add(
+            "tell_work",
+            "Something else they asked is still being worked on (at_work), and nothing of it is done yet. Call this first and alone, with its number, only where what they say now changes, narrows or corrects that one: \"rather in June\", \"only direct flights\", \"I meant the river\". It hears their words as they said them. The same asked about another thing, \"and the other one\", \"and in Rome?\", is asks_another: a question of its own, also where only at_work says what is meant by it. Read it with that, leave that work alone and answer it yourself, in full. does: what their words are to that work.",
+            json!({"work":integer,"does":{"enum":["changes","narrows","corrects","asks_another"]}}),
+        );
+    }
+    if request.aside && !request.beside {
+        add(
+            "put_on_canvas",
+            "You talk in the chat, and your answer stands there and nowhere else. Only when they ask to have it on their canvas, call this once, right after the last word of the answer.",
+            json!({}),
+        );
+    }
+    if !request.beside {
+        let mut doers = vec![json!("person"), json!("zephium"), json!("code")];
+        doers.extend(request.workflows.iter().map(|id| json!({ "workflow": id })));
+        add(
+            "propose_plan",
+            "Offer the steps that are left, where they want something set up, made, sent or followed over days. Never for a question that the answer settles. Write the whole answer first and call this once, right after its last word; the answer never lists these steps. Two to six steps, each one outcome in two to six words, without its number. doer: zephium for what you can do in their browser, code for work in files and programs on this computer, person for what only they can do: decide, sign in, pay, publish, send, be there. after: the earlier steps it needs, counted from 0. makes: what will stand on their canvas once it is done, a table, a text, a page, a file, a film, by its name in two to five words, or empty. day: the day it is for, YYYY-MM-DD, if they named one, or empty. Only what is still to do. They change it and start it themselves.",
+            json!({"steps":{"type":"array","maxItems":12,"items":{"type":"object","required":["title","doer","after","makes","day"],"properties":{
+                "title":string,"doer":{"enum":doers},"after":{"type":"array","items":integer},"makes":string,"day":string}}}}),
+        );
         add(
             "visit_site",
             "Open up to six pages of one site the person named or attached, in their own session and where they can watch: what is new for them, their orders, their lists. First, together in one call, the lists the site itself keeps for them: what is new, what others ask of them, what they were given to do, what of their own is not finished. Then once more, if a list leaves open what it is about, the few pages whose insides decide. Read only.",
             json!({"urls":{"type":"array","items":string}}),
         );
     }
-    if offered.unnamed {
+    if offered.unnamed && !request.aside {
         add(
             "name_workspace",
-            "Name this new workspace with your first call. Copy a short topic from the question word for word.",
+            "Name this new workspace with your first call. Copy what it is about from the question, word for word, two to five words: the things themselves, never a condition or what they want to avoid.",
             json!({"name":string}),
         );
     }
@@ -191,15 +268,18 @@ fn tools(offered: &Offered, request: &super::Request) -> Vec<WorkModelTool> {
         add(
             "use",
             "Do one of the actions a read page offers, by source and index. Alone, and only when the person asked for it.",
-            json!({"source":integer,"index":integer}),
+            json!({"source":integer,"index":integer,"why":{"type":"string","description":"What it gets the person, in a few plain words of yours: they read it before they say yes. Never what the page says about itself."}}),
         );
     }
     if !request.beside {
-        add(
-            "note",
-            "Put a note on the canvas beside its source, when the person asks for one.",
-            json!({"text":string,"source":integer}),
-        );
+        // With their things in hand a note is one of the things done there.
+        if !offered.hands {
+            add(
+                "note",
+                "Put a note on the canvas beside its source, when the person asks for one.",
+                json!({"text":string,"source":integer}),
+            );
+        }
         if cards {
             add(
                 "arrange",
@@ -231,6 +311,8 @@ fn tools(offered: &Offered, request: &super::Request) -> Vec<WorkModelTool> {
 
 const RULES: &str = include_str!("model/lead.md");
 const BESIDE: &str = include_str!("model/beside.md");
+const ASIDE: &str = include_str!("model/aside.md");
+const HERE: &str = include_str!("model/here.md");
 
 pub(super) fn turn(
     model: &LeadModel,
@@ -240,25 +322,29 @@ pub(super) fn turn(
 ) -> (LeadModel, WorkModelRequest) {
     let model = model.clone();
     let system = vec![WorkModelSystemBlock {
-        text: if question.beside {
-            format!("{RULES}\n{BESIDE}")
-        } else {
-            RULES.into()
+        text: {
+            let here = if offered.hands { HERE } else { "" };
+            match (question.beside, question.aside) {
+                (true, _) => format!("{RULES}{here}\n{BESIDE}"),
+                (_, true) => format!("{RULES}{here}\n{ASIDE}"),
+                _ => format!("{RULES}{here}"),
+            }
         },
         cache: true,
     }];
-    let tools = if offered.last {
-        vec![]
-    } else {
-        tools(offered, question)
-    };
+    let mut tools = tools(offered, question);
+    if offered.last {
+        // It looks for nothing more, but what was found may still be put
+        // where they wanted it.
+        tools.retain(|tool| offered.hands && tool.name == "do_here");
+    }
     let request = WorkModelRequest {
         model: model.entry.model.clone(),
         cache_key: Some(work_model_cache_key(&system, &tools)),
         system,
         tools,
         messages,
-        max_output_tokens: model.entry.max_output.min(6144),
+        max_output_tokens: model.entry.max_output.min(8192),
         reasoning: model.entry.supports.reasoning.then_some(
             // Weighing several pages against each other takes thought; the
             // first look at a question should not.

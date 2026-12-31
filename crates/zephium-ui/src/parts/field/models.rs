@@ -1,21 +1,22 @@
 //! Choosing who answers: the makers by their marks, their models, and how
 //! hard the chosen one thinks.
 
+use std::cell::Cell;
 use std::rc::Rc;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    canvas, div, fill, point, size as area, App, Bounds, Div, Entity, InteractiveElement,
-    IntoElement, ParentElement, Pixels, RenderOnce, Role, ScrollHandle, SharedString,
-    StatefulInteractiveElement, Styled, Window,
+    canvas, div, fill, point, size as area, AccessibleAction, App, Bounds, Div, Entity,
+    InteractiveElement, IntoElement, MouseButton, ParentElement, Pixels, RenderOnce, Role,
+    ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Window,
 };
 use gpui_component::input::{Input, InputState};
 
 use super::under::{corner, pad};
 use crate::maker::{Maker, MakerMark};
-use crate::material::{focus_ring, Lit, Reach, Relief};
 use crate::movement::Spring;
 use crate::parts::slip::Ground;
+use crate::parts::{release, Release};
 use crate::parts::{
     Badge, Button, ButtonSize, Changed, Handler, Held, Place, Slider, Slip, Tone, Tooltip, Touch,
     Typed,
@@ -256,6 +257,13 @@ impl Models {
         let corner = corner();
         // A maker's own shelf needs no mark on every line.
         let marked = self.finding || !matches!(self.shelf, Shelf::Of(_));
+        // The press that opened it may let go over a model.
+        let armed = window
+            .use_keyed_state("models-release", cx, |window, _| {
+                Rc::new(Cell::new(Release::out_at(window.mouse_position())))
+            })
+            .read(cx)
+            .clone();
         let rows: Vec<_> = self
             .models
             .iter()
@@ -328,7 +336,14 @@ impl Models {
                             .text_color(look.ink.tertiary)
                             .children(model.about.clone()),
                     )
-                    .children(star)
+                    // Keeping a model is not choosing it.
+                    .children(star.map(|star| {
+                        div()
+                            .flex_none()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .child(star)
+                    }))
                     .children(model.plan.clone().map(|plan| Badge::new(plan, Tone::Plain)))
                     .child(
                         div()
@@ -338,7 +353,12 @@ impl Models {
                                 el.child(Glyph::new(Sign::Tick).color(look.ink.primary))
                             }),
                     );
-                touch.wire(el, Some(Rc::new(move |window, cx| pick(i, window, cx))))
+                let take: Handler = Rc::new(move |window, cx| pick(i, window, cx));
+                let said = take.clone();
+                release::line(touch.wire(el, None), &armed, take)
+                    .on_a11y_action(AccessibleAction::Click, move |_, window, cx| {
+                        said(window, cx)
+                    })
             })
             .collect();
         let none = rows.is_empty();
@@ -571,95 +591,5 @@ impl RenderOnce for Orb {
         )
         .flex_none()
         .size(size::thinking())
-    }
-}
-
-/// What the field says about who answers: the mark, the model and how hard it
-/// thinks. It opens the choice.
-#[derive(IntoElement)]
-pub struct ModelButton {
-    maker: Maker,
-    name: SharedString,
-    thinking: Option<SharedString>,
-    open: bool,
-    press: Option<Handler>,
-}
-
-impl ModelButton {
-    pub fn new(maker: Maker, name: impl Into<SharedString>) -> Self {
-        Self {
-            maker,
-            name: name.into(),
-            thinking: None,
-            open: false,
-            press: None,
-        }
-    }
-    pub fn thinking(mut self, thinking: Option<SharedString>) -> Self {
-        self.thinking = thinking;
-        self
-    }
-    pub fn open(mut self, open: bool) -> Self {
-        self.open = open;
-        self
-    }
-    pub fn on_press(mut self, press: impl Fn(&mut Window, &mut App) + 'static) -> Self {
-        self.press = Some(Rc::new(press));
-        self
-    }
-}
-
-impl RenderOnce for ModelButton {
-    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let look = cx.look();
-        let touch = Touch::new(&"choose-model-button".into(), Held::default(), window, cx);
-        let warm = touch.warm(window, cx);
-        let round = size::control_m() / 2.;
-        let tone = if self.open {
-            look.fill.quiet_on
-        } else {
-            warm.tone(
-                gpui::transparent_black(),
-                look.fill.quiet_hover,
-                look.fill.quiet_pressed,
-            )
-        };
-        let level = look.edge(Relief::Level, Reach::Control);
-        let el = div()
-            .id("choose-model-button")
-            .role(Role::Button)
-            .aria_label(format!("Who answers: {}", self.name))
-            .aria_expanded(self.open)
-            .relative()
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap(space::s6())
-            .h(size::control_m())
-            .pl(space::s8())
-            .pr(space::s12())
-            .rounded(round)
-            .bg(tone)
-            .when(self.open, |el| el.lit(round, level))
-            .whitespace_nowrap()
-            .child(MakerMark::new(self.maker).size(space::s16()))
-            .child(
-                div()
-                    .step(text::label())
-                    .text_color(look.ink.primary)
-                    .child(self.name),
-            )
-            .when_some(self.thinking, |el, thinking| {
-                el.child(
-                    div()
-                        .step(text::body())
-                        .text_color(look.ink.tertiary)
-                        .child(thinking),
-                )
-            })
-            .when(touch.shows_focus(window), |el| {
-                el.child(focus_ring(round, &look))
-            });
-        touch.wire(el, self.press)
     }
 }

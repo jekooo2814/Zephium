@@ -1,14 +1,20 @@
 //! Profile-scoped runs. Only the product worker writes checkpoints.
 mod owner;
-pub(super) use owner::recover;
 pub(crate) use owner::Book;
-pub use owner::{Fate, RunAsk, RunView, RunsView};
+pub(super) use owner::{recover, AtWork};
+pub use owner::{DecisionView, Fate, Line, RunAsk, RunView, RunsView};
 mod browser;
+pub mod desk;
 mod guest;
+pub(crate) mod hands;
 mod pages;
+mod real;
+mod reply;
 pub(super) use guest::Guests;
 pub use pages::public_page;
+pub(super) use real::Sites;
 mod model;
+pub(crate) use model::local_service;
 #[cfg(debug_assertions)]
 pub mod replay;
 
@@ -35,13 +41,16 @@ use tokio::sync::{mpsc, oneshot, watch};
 use zephium_core::ids::ItemId;
 use zephium_core::ports::engine::Partition;
 use zephium_engine::{page_reader, WebviewEngine};
+pub use zephium_product::workspace::hands as own;
 pub use zephium_product::workspace::{
-    currency, regional, Activity, Block, Cell, Control, ControlFormat, Document, Effect, Error,
-    Event, Fetch, Input, Key, Op, Output, Part, Permission, Request, Result, Selection, Source,
+    currency, regional, Activity, Asks, Block, Cell, Control, ControlFormat, Document, Effect,
+    Error, Event, Fetch, Input, Key, Op, Output, Part, Permission, Request, Result, Selection,
+    Source,
 };
 pub use zephium_product::workspace::{
-    spoken, Cost, Costs, Day, Item, Known, Layout, Place, Row, Section, Shows, Span, Stands, Stop,
-    Style, Thing, Wait, Words, MOST_WORDS,
+    spoken, taken, Basis, By, Chapter, Cost, Costs, Day, Drawn, Hand, Item, Known, Layout, Leg,
+    Place, Road, Row, Section, Shows, Span, Spot, Stands, Stop, Style, Thing, Travel, Wait, Words,
+    MOST_WORDS,
 };
 use zephium_product::{
     self as p,
@@ -97,8 +106,9 @@ pub enum Update {
     Show(CardId),
     Responding,
     Agent(Event),
-    /// A program from outside has asked nothing of it for a while.
-    Resting,
+    /// A page a program from outside opened is there. True once what was
+    /// asked of it last is done, and nothing else was asked since.
+    Resting(bool),
     Workflow(workflows::Progress),
     End(Result<p::TaskState>),
 }
@@ -146,6 +156,8 @@ pub struct Runs {
     partition: Partition,
     search: Search,
     store: Arc<SqliteStore>,
+    media: zephium_store::MediaStore,
+    hands: Option<Arc<hands::Hands>>,
 }
 pub(super) fn asks_deeper(question: &str) -> bool {
     let words = question.trim_start().to_ascii_lowercase();
@@ -207,7 +219,7 @@ impl Runs {
         jobs: Arc<workflows::Jobs>,
         partition: Partition,
         search: Search,
-        store: Arc<SqliteStore>,
+        (store, media): (Arc<SqliteStore>, zephium_store::MediaStore),
     ) -> Option<Self> {
         let scope = visible.0.lock().ok()?.window.scope?;
         if scope.profile != partition.profile() || scope.workspace.is_none() {
@@ -223,6 +235,8 @@ impl Runs {
             partition,
             search,
             store,
+            media,
+            hands: None,
         })
     }
     /// Whether the person lets the agent work at all.
@@ -325,6 +339,11 @@ impl Runs {
         }
         let s = self.visible.0.lock().map_err(|_| Error::Unavailable)?;
         let mut selected = HashMap::new();
+        // What a task brings is the person's choice too, also where its
+        // workspace is not the one they look at now.
+        if self.product.assignment().is_some() && s.window.scope != Some(self.scope) {
+            return Ok(selected);
+        }
         for selection in &request.selected {
             let id = &selection.card;
             if s.window.scope != Some(self.scope)
@@ -344,7 +363,11 @@ impl Runs {
         }
         Ok(selected)
     }
-    async fn continue_run(&self, key: Key) -> std::result::Result<Session, StartError> {
+    async fn continue_run(
+        &self,
+        key: Key,
+        reply: Option<String>,
+    ) -> std::result::Result<Session, StartError> {
         self.allowed()?;
         self.check(key)?;
         let mut stop = self.jobs.stopping.subscribe();
@@ -352,7 +375,9 @@ impl Runs {
             _ = stop.wait_for(|b| *b) => return Err(Error::Stale.into()),
             result = self.model() => result?,
         };
-        Ok(self.launch(Err(key), model, HashMap::new()).await?)
+        Ok(self
+            .launch(Err((key, reply)), model, HashMap::new())
+            .await?)
     }
     fn check(&self, key: Key) -> Result<()> {
         self.current()?;
@@ -405,6 +430,10 @@ impl Runs {
         self.check(key)?;
         self.at_rest().progress(key).await
     }
+    pub(super) async fn talk(&self, key: Key) -> Result<w::Talk> {
+        self.check(key)?;
+        self.at_rest().talk(key).await
+    }
     pub async fn serves(&self, key: Key) -> Result<Vec<(CardId, usize)>> {
         self.check(key)?;
         self.at_rest().serves(key).await
@@ -425,9 +454,38 @@ impl Runs {
         }
         self.at_rest().resume(key).await?.adjust(id, value).await
     }
+    /// What the person changes in a finished answer themselves.
+    async fn by_hand(&self, key: Key, hand: &Hand) -> Result<()> {
+        self.check(key)?;
+        let _owner = self.claim(key.run)?;
+        self.at_rest().resume(key).await?.by_hand(hand).await
+    }
+    async fn undone(&self, key: Key, many: usize) -> Result<()> {
+        self.check(key)?;
+        let _owner = self.claim(key.run)?;
+        self.at_rest().resume(key).await?.undone(many).await
+    }
+    /// They want nothing more of what it asked them about.
+    async fn drop_question(&self, key: Key) -> Result<()> {
+        self.check(key)?;
+        let _owner = self.claim(key.run)?;
+        let at = self.product.snapshot(key.scope()).await?.revision;
+        let dropped = p::Intent::SetRun {
+            run: key.run,
+            state: p::TaskState::Cancelled,
+            result: None,
+        };
+        self.product.submit(key.scope(), at, dropped).await?;
+        Ok(())
+    }
+    async fn on_road(&self, key: Key, change: Travel) -> Result<()> {
+        self.check(key)?;
+        let _owner = self.claim(key.run)?;
+        self.at_rest().resume(key).await?.on_road(change).await
+    }
     async fn launch(
         &self,
-        input: std::result::Result<(Request, p::Revision), Key>,
+        input: std::result::Result<(Request, p::Revision), (Key, Option<String>)>,
         model: LeadModel,
         selected: HashMap<CardId, Page>,
     ) -> Result<Session> {
@@ -461,9 +519,13 @@ impl Runs {
                         let owner = runs.claim(run.key().run)?;
                         Ok((run, owner))
                     }
-                    Err(key) => {
+                    Err((key, reply)) => {
                         let owner = runs.claim(key.run)?;
-                        Ok((service.resume(key).await?, owner))
+                        let run = match reply {
+                            Some(words) => service.reply(key, words).await?,
+                            None => service.resume(key).await?,
+                        };
+                        Ok((run, owner))
                     }
                 }
             };
@@ -494,7 +556,10 @@ impl Runs {
                     tx.try_send(Update::Agent(event))
                         .map_err(|_| Error::Capacity)
                 };
-                while !run.status_now().closed() && run.status_now() != p::TaskState::Waiting {
+                while !run.status_now().closed()
+                    && run.status_now() != p::TaskState::Waiting
+                    && !run.waits()
+                {
                     if let Ok((id, n, reply)) = changes.try_recv() {
                         let result = run.adjust(id, n).await;
                         let _ = reply.send(result.as_ref().map(|_| ()).map_err(|e| *e));
@@ -634,6 +699,35 @@ mod tests {
             visible.wait_for_page(scope, card, 4, &tx).await,
             Err(Error::Stale)
         );
+    }
+    #[tokio::test]
+    async fn a_search_says_that_it_needs_a_window_and_goes_on_in_it() {
+        let visible = Presentation::default();
+        let card = CardId::generate();
+        let (tx, mut rx) = mpsc::channel(4);
+        let wait = visible.until_window(card, &tx);
+        tokio::pin!(wait);
+        tokio::select! {
+            _ = &mut wait => panic!("there is no window"),
+            event = rx.recv() => assert!(matches!(event, Some(Update::NeedsPage(id, true)) if id == card)),
+        }
+        visible.bind(Arc::new(Window {
+            scope: Some(Scope {
+                profile: 1.into(),
+                space: 2.into(),
+                workspace: Some(3.into()),
+            }),
+            ..Window::default()
+        }));
+        wait.await.unwrap();
+        assert!(matches!(rx.try_recv(), Ok(Update::NeedsPage(id, false)) if id == card));
+        // With a window it says nothing.
+        visible.until_window(card, &tx).await.unwrap();
+        assert!(rx.try_recv().is_err());
+        // Once nobody listens any more it ends.
+        visible.close();
+        drop(rx);
+        assert_eq!(visible.until_window(card, &tx).await, Err(Error::Capacity));
     }
     #[test]
     fn a_page_is_held_only_while_its_window_is_shown() {

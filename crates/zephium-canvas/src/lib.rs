@@ -2,6 +2,7 @@
 //! A workspace-local GPUI canvas. Subscribe to [Intent] and supply confirmed
 //! geometry with [Canvas::set_scene]. All window coordinates are logical pixels.
 
+pub mod clock;
 mod images;
 mod input;
 mod paint;
@@ -57,6 +58,8 @@ pub struct Scene {
     pub cards: SpatialIndex,
     pub connections: Vec<(Id, Id)>,
     pub shapes: Vec<Shape>,
+    /// What else lies here and is drawn by others. Lines may lead to it.
+    pub others: Vec<(Id, Rect)>,
 }
 
 impl From<&model::Layout> for Scene {
@@ -72,6 +75,7 @@ impl From<&model::Layout> for Scene {
             cards,
             connections,
             shapes: Vec::new(),
+            others: Vec::new(),
         }
     }
 }
@@ -133,6 +137,11 @@ pub trait Cards: 'static {
     fn page(&self, _card: &CardFrame) -> Option<Rect> {
         None
     }
+    /// The same for a page that is only a picture, being too small to be live.
+    /// A press there is meant for the page all the same.
+    fn still(&self, _card: &CardFrame) -> Option<Rect> {
+        None
+    }
     /// Whether the page on this card has the pointer for itself. Otherwise the
     /// canvas has it there as everywhere.
     fn in_use(&self, _card: Id) -> bool {
@@ -183,6 +192,14 @@ pub enum Intent {
     Open(Id),
     /// A native page took the first press on its card.
     UsePage(Id),
+    /// A click on a page that could not take it yet, such as one that is still
+    /// a picture. `at` is where, in shares of the page's width and height, and
+    /// `high` the page's height over its width.
+    PressPage {
+        id: Id,
+        at: Point,
+        high: f32,
+    },
     /// Escape: back out of whatever is open.
     Back,
     /// A travel finished, inside `entered` or back on the canvas.
@@ -262,6 +279,8 @@ pub struct Canvas {
     scene: Scene,
     visible: Vec<Id>,
     placements: Vec<PagePlacement>,
+    /// Pages seen as pictures only, and where.
+    stills: Vec<(Id, Rect)>,
     prepared: Vec<paint::Prepared>,
     cards: Box<dyn Cards>,
     pub projection: Projection,
@@ -273,6 +292,10 @@ pub struct Canvas {
     images: images::Images,
     gesture: Option<input::Gesture>,
     first_press: Option<Id>,
+    /// Where on a page that could not take it the button is held.
+    page_press: Option<(Id, Point, f32)>,
+    /// Fingers are still on the pad for a gesture the canvas took.
+    fingers: bool,
     space: bool,
     /// The person chose to move the view by hand.
     hand: bool,
@@ -327,6 +350,7 @@ impl Canvas {
             scene,
             visible: Vec::new(),
             placements: Vec::new(),
+            stills: Vec::new(),
             prepared: Vec::new(),
             cards: Box::new(cards),
             images,
@@ -343,6 +367,8 @@ impl Canvas {
             culling: Culling::default(),
             gesture: None,
             first_press: None,
+            page_press: None,
+            fingers: false,
             space: false,
             hand: false,
             over: None,
@@ -364,6 +390,14 @@ impl Canvas {
         }
     }
 
+    /// Chooses these in place of what was chosen before.
+    pub fn choose(&mut self, ids: impl IntoIterator<Item = Id>, cx: &mut Context<Self>) {
+        let there = |id: &Id| self.scene.cards.rect(*id).is_some();
+        self.selection.ids = ids.into_iter().filter(there).collect();
+        self.selection.focus = None;
+        cx.notify();
+    }
+
     pub fn set_scene(&mut self, scene: Scene, cx: &mut Context<Self>) {
         self.cancel();
         self.selection
@@ -380,7 +414,7 @@ impl Canvas {
             self.set_camera(back, cx);
         }
         if !self.style.travel.is_zero() {
-            let now = Instant::now();
+            let now = clock::now();
             for id in scene.cards.reading_order() {
                 let (Some(old), Some(new)) = (self.shown(id), scene.cards.rect(id)) else {
                     continue;
@@ -420,7 +454,7 @@ impl Canvas {
         connections: Vec<(Id, Id)>,
         cx: &mut Context<Self>,
     ) {
-        let now = Instant::now();
+        let now = clock::now();
         if !removed.is_empty() {
             self.cancel();
         }
@@ -454,17 +488,59 @@ impl Canvas {
         self.scene.connections = connections;
         cx.notify();
     }
+    /// What leads from one thing to another.
+    pub fn lines(&mut self, lines: Vec<(Id, Id)>, cx: &mut Context<Self>) {
+        if self.scene.connections != lines {
+            self.scene.connections = lines;
+            cx.notify();
+        }
+    }
+    /// Where the things lie that others draw here.
+    pub fn others(&mut self, others: Vec<(Id, Rect)>, cx: &mut Context<Self>) {
+        if self.scene.others != others {
+            self.scene.others = others;
+            cx.notify();
+        }
+    }
+    /// The card the pointer is on.
+    pub fn over(&self) -> Option<Id> {
+        self.over.map(|(id, _)| id)
+    }
+    /// Where a card lies.
+    pub fn lies(&self, id: Id) -> Option<Rect> {
+        self.scene.cards.rect(id)
+    }
+    /// A card goes along with something that is moved by hand.
+    pub fn carry(&mut self, id: Id, to: Rect, cx: &mut Context<Self>) {
+        self.moves.remove(&id);
+        self.scene.cards.set(id, to);
+        cx.notify();
+    }
     pub fn refresh_view(&mut self, id: Id, cx: &mut Context<Self>) {
         self.views.remove(&id);
         cx.notify();
     }
 
     fn slide(&self) -> f32 {
-        self.style.travel.as_secs_f32() * 0.75
+        self.slides_for().as_secs_f32()
+    }
+
+    /// How long a card takes to its new place. What is drawn with it goes at
+    /// the same pace.
+    pub fn slides_for(&self) -> Duration {
+        self.style.travel.mul_f32(0.75)
+    }
+
+    /// Lets a card that has just come grow out of `from`.
+    pub fn grow(&mut self, id: Id, from: Rect, cx: &mut Context<Self>) {
+        if !self.style.travel.is_zero() && self.scene.cards.rect(id).is_some() {
+            self.moves.insert(id, (from, clock::now()));
+            cx.notify();
+        }
     }
 
     /// Where a card is drawn now: its place, or on its way there.
-    pub(crate) fn shown(&self, id: Id) -> Option<Rect> {
+    pub fn shown(&self, id: Id) -> Option<Rect> {
         let to = self.scene.cards.rect(id)?;
         let Some((from, start)) = self.moves.get(&id) else {
             return Some(to);
@@ -472,7 +548,7 @@ impl Canvas {
         if self.gesture.is_some() {
             return Some(to);
         }
-        let t = settle((start.elapsed().as_secs_f32() / self.slide()).min(1.));
+        let t = settle((clock::since(*start).as_secs_f32() / self.slide()).min(1.));
         Some(Rect {
             origin: from.origin.lerp(to.origin, t),
             size: from.size.lerp(to.size, t),
@@ -482,7 +558,7 @@ impl Canvas {
     fn shown_shape(&self, shape: &Shape) -> Rect {
         match self.shape_moves.get(&shape.key) {
             Some((from, start)) => {
-                let t = settle((start.elapsed().as_secs_f32() / self.slide()).min(1.));
+                let t = settle((clock::since(*start).as_secs_f32() / self.slide()).min(1.));
                 Rect {
                     origin: from.origin.lerp(shape.rect.origin, t),
                     size: from.size.lerp(shape.rect.size, t),
@@ -496,9 +572,9 @@ impl Canvas {
     fn settle_moves(&mut self) -> bool {
         let slide = self.slide();
         self.moves
-            .retain(|_, (_, start)| start.elapsed().as_secs_f32() < slide);
+            .retain(|_, (_, start)| clock::since(*start).as_secs_f32() < slide);
         self.shape_moves
-            .retain(|_, (_, start)| start.elapsed().as_secs_f32() < slide);
+            .retain(|_, (_, start)| clock::since(*start).as_secs_f32() < slide);
         !self.moves.is_empty() || !self.shape_moves.is_empty()
     }
 
@@ -522,7 +598,7 @@ impl Canvas {
         self.lifts.get(&id).map_or(0., |lift| {
             let whole = self.style.lift.as_secs_f32();
             let part = if whole > 0. {
-                settle((lift.since.elapsed().as_secs_f32() / whole).min(1.))
+                settle((clock::since(lift.since).as_secs_f32() / whole).min(1.))
             } else {
                 1.
             };
@@ -534,7 +610,7 @@ impl Canvas {
     pub(crate) fn hold(&mut self, ids: &[Id], held: bool) {
         for &id in ids {
             let from = self.lift(id);
-            let since = Instant::now();
+            let since = clock::now();
             self.lifts.insert(id, Lift { held, from, since });
         }
     }
@@ -543,8 +619,10 @@ impl Canvas {
     fn settle_lifts(&mut self) -> bool {
         let whole = self.style.lift;
         self.lifts
-            .retain(|_, lift| lift.held || lift.since.elapsed() < whole);
-        self.lifts.values().any(|lift| lift.since.elapsed() < whole)
+            .retain(|_, lift| lift.held || clock::since(lift.since) < whole);
+        self.lifts
+            .values()
+            .any(|lift| clock::since(lift.since) < whole)
     }
 
     /// The canvas area in window pixels, as of the last frame.
@@ -562,6 +640,12 @@ impl Canvas {
         self.travel = Some(travel::Travel::timed(self.place(), to, duration));
         self.tick(cx);
         cx.notify();
+    }
+
+    /// Where the view is, or is on its way to.
+    pub fn heading(&self) -> Camera {
+        let to = self.travel.map(|mut travel| travel.heading().camera);
+        self.home().or(to).unwrap_or(self.camera)
     }
 
     /// Moves the view to `to`, unless a card is open.
@@ -586,6 +670,37 @@ impl Canvas {
         if let Some((id, _)) = self.opened {
             self.opened = Some((id, camera));
             self.animate(camera, 0., cx);
+        }
+    }
+
+    /// The open card is left for `camera` later, instead of where the view was.
+    pub fn set_home(&mut self, camera: Camera) {
+        if let Some((_, home)) = &mut self.opened {
+            *home = camera;
+        }
+    }
+
+    /// Where the view heads for lies this much further along, because what
+    /// stands beside the canvas is about to take room from it or give it back.
+    pub fn bear(&mut self, by: Point) {
+        let on = |camera: &mut Camera| {
+            let center = camera.center + by.scaled(1. / camera.zoom());
+            *camera = Camera::new(center, camera.zoom());
+        };
+        if let Some((_, home)) = &mut self.opened {
+            on(home);
+        } else if let Some(travel) = &mut self.travel {
+            on(&mut travel.heading().camera);
+        }
+    }
+
+    /// The same for what is seen now, a frame at a time while that happens, so
+    /// that everything on the canvas lies still on the screen.
+    pub fn lean(&mut self, by: Point, cx: &mut Context<Self>) {
+        if self.opened.is_none() {
+            let center = self.camera.center + by.scaled(1. / self.camera.zoom());
+            self.camera = Camera::new(center, self.camera.zoom());
+            self.publish(cx);
         }
     }
 
@@ -664,7 +779,7 @@ impl Canvas {
 
     /// Finish entry without painting the journey. An app has no scene rectangle.
     pub fn enter_now(&mut self, id: Id, cx: &mut Context<Self>) {
-        let home = self.home().unwrap_or(self.camera);
+        let home = self.heading();
         self.settle = None;
         self.stalled = None;
         self.travel = None;
@@ -681,7 +796,8 @@ impl Canvas {
     pub fn enter(&mut self, id: Id, cx: &mut Context<Self>) {
         if let Some(rect) = self.scene.cards.rect(id) {
             self.selection.select(id, false);
-            self.opened = Some((id, self.opened.map_or(self.camera, |o| o.1)));
+            // On a way somewhere, it comes back to the end of that.
+            self.opened = Some((id, self.heading()));
             self.animate(Camera::frame(rect, self.viewport, 0.), 1., cx);
         }
     }
@@ -702,7 +818,7 @@ impl Canvas {
         } else {
             Duration::ZERO
         };
-        let (next, there) = travel.step(at, Instant::now(), response, self.viewport);
+        let (next, there) = travel.step(at, clock::now(), response, self.viewport);
         (self.camera, self.progress) = (next.camera, next.open);
         if !there {
             self.publish(cx);
@@ -772,7 +888,7 @@ impl Canvas {
 
 /// A critically damped spring over normalised time: it leaves gently,
 /// covers most of the way early and settles without overshoot.
-fn settle(x: f32) -> f32 {
+pub fn settle(x: f32) -> f32 {
     const K: f32 = 7.;
     let raw = |x: f32| 1. - (1. + K * x) * (-K * x).exp();
     (raw(x) / raw(1.)).min(1.)

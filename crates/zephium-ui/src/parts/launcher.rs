@@ -1,0 +1,342 @@
+//! What the launcher over other apps is made of: the line one types in and,
+//! apart from it, the piece that shows what the words lead to. The piece is as
+//! high as what it holds.
+
+mod beside;
+mod days;
+mod face;
+mod figure;
+mod keys;
+mod piece;
+mod rest;
+mod row;
+mod says;
+
+use gpui::prelude::FluentBuilder as _;
+use gpui::{
+    canvas, div, fill, point, px, AnyElement, App, Bounds, Div, Entity, InteractiveElement,
+    IntoElement, MouseButton, ParentElement, Pixels, RenderOnce, Role, SharedString,
+    StatefulInteractiveElement as _, Styled, Window,
+};
+use gpui_component::input::{Input, InputState};
+
+use crate::material::{edge_layer, Reach, Relief};
+use crate::parts::{Handler, Typed};
+use crate::sign::{Glyph, Sign};
+use crate::tokens::{radius, size, space, text, ActiveLook, Depth};
+
+pub use beside::{nothing, page, page_height, rows, Beside};
+pub use days::Days;
+pub use face::{icon, Face};
+pub use figure::Figure;
+pub use keys::KeyCaps;
+pub use piece::PieceLook;
+pub use rest::{Apps, Place};
+pub use row::{Choice, Row};
+pub use says::{buttons, Do, Says};
+
+/// The most the launcher takes, without the room for its shadow.
+pub fn whole() -> gpui::Size<Pixels> {
+    gpui::size(
+        size::launcher(),
+        size::launcher_line() + size::launcher_gap() + size::launcher_piece(),
+    )
+}
+
+/// The same with it: at the sides, above and below.
+pub fn with_air(whole: gpui::Size<Pixels>) -> gpui::Size<Pixels> {
+    let (sides, above, below) = size::launcher_air();
+    gpui::size(whole.width + sides * 2., whole.height + above + below)
+}
+
+/// The corners of the line and of the piece below it.
+pub fn corners() -> (Pixels, Pixels) {
+    (size::launcher_line() / 2., radius::launcher())
+}
+
+/// The corners of what lies at the edge of the piece: they share its centres.
+pub fn inner() -> Pixels {
+    radius::inner(radius::launcher(), size::launcher_in())
+}
+
+/// Where the line and the piece below it lie in their window, and how round
+/// they are. The piece is as high as what it holds. Whatever lies under them,
+/// the system's material or a ground of its own, takes its form from here.
+pub fn outlines(high: Pixels) -> [(Bounds<Pixels>, Pixels); 2] {
+    let (sides, above, _) = size::launcher_air();
+    let (line_round, round) = corners();
+    let line = size::launcher_line();
+    let of = |down, high| {
+        Bounds::new(
+            point(sides, above + down),
+            gpui::size(size::launcher(), high),
+        )
+    };
+    [
+        (of(px(0.), line), line_round),
+        (of(line + size::launcher_gap(), high), round),
+    ]
+}
+
+/// What both pieces cast, and then the ground of each: the system's own
+/// material, with nothing of the shadow under it. A piece's shadow never falls
+/// on the other one.
+fn grounds(high: Pixels, material: bool, cx: &App) -> impl IntoElement {
+    let look = cx.look();
+    let shadow = look.shadow(Depth::Alone);
+    // Without a material it is a sheet of its own.
+    let covers = if material { look.launcher_cover } else { 1. };
+    let (cover, veil) = (look.tone.overlay.opacity(covers), look.fill.launcher);
+    let veil = veil.opacity(1. - covers);
+    canvas(
+        |_, _, _| (),
+        move |window_bounds, (), window, _| {
+            let both = outlines(high)
+                .map(|(bounds, round)| (bounds + window_bounds.origin, round))
+                .into_iter()
+                .filter(|(bounds, _)| bounds.size.height > px(0.));
+            let both: Vec<_> = both.collect();
+            for (bounds, round) in both.iter().copied() {
+                window.paint_drop_shadows(bounds, round.into(), &shadow);
+            }
+            for (key, (bounds, round)) in (1..).zip(both) {
+                window.paint_opening(key, bounds, round.into());
+                for tone in [cover, veil] {
+                    if tone.a > 0. {
+                        window.paint_quad(fill(bounds, tone).corner_radii(round));
+                    }
+                }
+            }
+        },
+    )
+    .absolute()
+    .inset_0()
+}
+
+fn pane(round: Pixels, cx: &App) -> Div {
+    let look = cx.look();
+    div()
+        .relative()
+        .flex_none()
+        .w_full()
+        .rounded(round)
+        .occlude()
+        .child(
+            div()
+                .absolute()
+                .inset_0()
+                .child(edge_layer(round, look.edge(Relief::Raised, Reach::Window))),
+        )
+}
+
+/// The whole of it, in its window. The piece is so high, and isn't there when
+/// it holds nothing. `material` says whether the system lays one under both. A
+/// press beside them is one somewhere else.
+pub fn sheet(
+    line: impl IntoElement,
+    piece: impl IntoElement,
+    high: Pixels,
+    material: bool,
+    leave: Handler,
+    cx: &App,
+) -> Div {
+    let (sides, above, below) = size::launcher_air();
+    let (line_round, round) = corners();
+    div()
+        .relative()
+        .size_full()
+        .px(sides)
+        .pt(above)
+        .pb(below)
+        .on_mouse_down(MouseButton::Left, move |_, window, cx| leave(window, cx))
+        .child(grounds(high, material, cx))
+        .child(
+            div()
+                .relative()
+                .flex()
+                .flex_col()
+                .gap(size::launcher_gap())
+                .child(
+                    pane(line_round, cx)
+                        .h(size::launcher_line())
+                        .debug_selector(|| "launcher-line".into())
+                        .child(line),
+                )
+                .when(high > px(0.), |el| {
+                    el.child(
+                        pane(round, cx)
+                            .h(high)
+                            .debug_selector(|| "launcher-piece".into())
+                            .child(
+                                div()
+                                    .size_full()
+                                    .rounded(round)
+                                    .overflow_hidden()
+                                    .child(piece),
+                            ),
+                    )
+                }),
+        )
+}
+
+/// The line one types in. What Return leads to goes on after the words.
+#[derive(IntoElement)]
+pub struct Line {
+    input: Entity<InputState>,
+    lead: AnyElement,
+    back: Option<Handler>,
+    typed: SharedString,
+    rest: SharedString,
+    hint: SharedString,
+    /// The hint is news.
+    says: bool,
+    end: Option<AnyElement>,
+}
+
+impl Line {
+    /// `lead` is drawn [`size::icon_l`] large.
+    pub fn new(input: Entity<InputState>, lead: impl IntoElement) -> Self {
+        Self {
+            input,
+            lead: lead.into_any_element(),
+            back: None,
+            typed: "".into(),
+            rest: "".into(),
+            hint: "".into(),
+            says: false,
+            end: None,
+        }
+    }
+    /// It is about something, and a press on that lets it go.
+    pub fn back(mut self, back: Option<Handler>) -> Self {
+        self.back = back;
+        self
+    }
+    /// What stands at the end of it.
+    pub fn end(mut self, end: Option<AnyElement>) -> Self {
+        self.end = end;
+        self
+    }
+    /// The words, and how what they lead to goes on after them.
+    pub fn words(mut self, typed: impl Into<SharedString>, rest: impl Into<SharedString>) -> Self {
+        self.typed = typed.into();
+        self.rest = rest.into();
+        self
+    }
+    /// What it says while nothing is typed.
+    pub fn hint(mut self, hint: impl Into<SharedString>) -> Self {
+        self.hint = hint.into();
+        self
+    }
+    pub fn says(mut self, says: bool) -> Self {
+        self.says = says;
+        self
+    }
+}
+
+impl RenderOnce for Line {
+    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+        let look = cx.look();
+        let over = || {
+            div()
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .whitespace_nowrap()
+        };
+        let lead = div()
+            .id("launcher-lead")
+            .group("launcher-lead")
+            .relative()
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .size(size::icon_l());
+        let lead = match self.back {
+            None => lead.child(self.lead),
+            // Under the pointer it says what a press does.
+            Some(back) => lead
+                .role(Role::Button)
+                .aria_label("Back")
+                .child(
+                    div()
+                        .group_hover("launcher-lead", |el| el.opacity(0.))
+                        .child(self.lead),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .opacity(0.)
+                        .group_hover("launcher-lead", |el| el.opacity(1.))
+                        .child(
+                            Glyph::new(Sign::Back)
+                                .size(size::icon_l())
+                                .color(look.ink.primary),
+                        ),
+                )
+                .on_click(move |_, window, cx| back(window, cx)),
+        };
+        // Its sign stands over the middle of those below it.
+        let edge = size::launcher_edge() + (size::launcher_lead() - size::icon_l()) / 2.;
+        div()
+            .flex()
+            .size_full()
+            .items_center()
+            .gap(size::launcher_words() - edge - size::icon_l())
+            .pl(edge)
+            .pr(size::launcher_edge())
+            .step(text::typed())
+            .child(lead)
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .overflow_hidden()
+                    .when(self.typed.is_empty(), |el| {
+                        el.child(
+                            // The caret has its own room before it.
+                            over()
+                                .pl(if self.says { px(0.) } else { space::s4() })
+                                .text_color(if self.says {
+                                    look.ink.primary
+                                } else {
+                                    look.ink.hint
+                                })
+                                .child(self.hint.clone()),
+                        )
+                    })
+                    .when(!self.typed.is_empty() && !self.rest.is_empty(), |el| {
+                        el.child(
+                            over()
+                                .text_color(look.ink.hint)
+                                // The words themselves only take their room.
+                                .child(div().flex_none().invisible().child(self.typed.clone()))
+                                .child(div().min_w_0().one_line().child(self.rest)),
+                        )
+                    })
+                    .child(
+                        over().text_color(look.ink.primary).child(
+                            Input::new(&self.input)
+                                .appearance(false)
+                                .px_0()
+                                .py_0()
+                                .h(text::typed().line)
+                                .text_size(text::typed().size)
+                                .aria_label(self.hint),
+                        ),
+                    ),
+            )
+            .children(self.end.map(|end| {
+                div()
+                    .flex_none()
+                    .ml(space::s8())
+                    .step(text::body())
+                    .child(end)
+            }))
+    }
+}

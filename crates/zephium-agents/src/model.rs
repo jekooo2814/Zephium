@@ -66,6 +66,8 @@ pub enum Failure {
     HandshakeTimeout,
     FirstMessageTimeout,
     Overloaded,
+    /// The folder sets the program up in a way it cannot be told to leave out.
+    BringsSetup,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -207,6 +209,10 @@ pub struct HandoffRef {
 #[cfg_attr(feature = "ipc-types", derive(specta::Type))]
 pub struct TurnInput {
     pub text: String,
+    /// What goes along with the words and is not a part of them. It is sent and
+    /// never shown as if the person had said it.
+    #[serde(default)]
+    pub about: String,
     pub attachments: Vec<AttachmentRef>,
     pub handoff: Option<HandoffRef>,
 }
@@ -305,6 +311,9 @@ pub enum RequestKind {
         command: String,
         cwd: String,
         reason: Option<String>,
+        /// It asks for this command, and for nothing that goes with it.
+        #[serde(default)]
+        alone: bool,
     },
     Edit {
         files: Vec<String>,
@@ -375,6 +384,9 @@ pub enum SessionEvent {
         native: NativeId,
         parent: Option<NativeId>,
         model: Option<String>,
+        /// How it works now, if the program said so.
+        #[serde(default)]
+        mode: Option<ModeId>,
         capabilities: Capabilities,
     },
     State(State),
@@ -448,6 +460,35 @@ impl Failure {
                 "The agent did not respond in time. Try again."
             }
             Self::Overloaded => "The agent is busy. Try again later.",
+            Self::BringsSetup => "This folder sets the agent up. It cannot be left out.",
         }
     }
+}
+
+/// A link says its words and not where it leads.
+pub fn unlinked(line: &str) -> String {
+    let (mut out, mut rest) = (String::new(), line);
+    while let Some((before, words, after)) = rest.split_once('[').and_then(|(before, on)| {
+        let (words, on) = on.split_once("](")?;
+        Some((before, words, on.split_once(')')?.1))
+    }) {
+        out.extend([before, words]);
+        rest = after;
+    }
+    out + rest
+}
+
+/// What an agent says first of what came of its work.
+pub fn first_words(markdown: &str) -> Option<String> {
+    let line = markdown.lines().find(|line| !line.trim().is_empty())?;
+    let line = unlinked(line).replace(['*', '`'], "");
+    let first = line.trim_start_matches(['#', '-', ' ']).trim_end();
+    (!first.is_empty()).then(|| first.chars().take(240).collect())
+}
+
+#[test]
+fn what_came_of_it_is_said_without_its_signs_and_addresses() {
+    let said = "\n## **Fixed** in [index.js](/tmp/a/index.js:12)\n\nMore of it.";
+    assert_eq!(first_words(said).as_deref(), Some("Fixed in index.js"));
+    assert_eq!(first_words(" \n"), None);
 }

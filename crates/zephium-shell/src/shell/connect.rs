@@ -11,20 +11,34 @@ pub(super) mod agent;
 mod kept;
 pub(super) mod maps;
 mod place;
+pub(super) use place::written_task;
+pub(super) mod steps;
 mod workflows;
 
 #[derive(Default)]
 pub(super) struct Connected {
     pub(super) watch: super::watch::Watches,
     pub(super) agent: agent::Agent,
+    /// What the canvas had at hand while the chat has the agent.
+    behind: Option<agent::Behind>,
+    /// The canvas is followed now while the chat has the agent. What it asks
+    /// waits until it has the agent itself.
+    aback: bool,
+    /// Asked before the one before it had begun. They come right after it.
+    later: std::collections::VecDeque<agent::Later>,
+    /// What was at work for the chat when it was last heard of.
+    talks: std::collections::HashSet<p::ResourceId>,
     pub(super) workflow: workflows::Workflow,
     map: maps::Map,
     together: kept::Together,
     /// The search that was open in each workspace when the person left it.
     pub(super) left_open: HashMap<WorkspaceId, search::LeftOpen>,
     pub(super) tied: maps::Tied,
+    lit: steps::Lit,
 
     pub(super) outside: Option<outside::Outside>,
+    /// The question of a program from outside that shows all it means.
+    pub(super) spelled: Option<u64>,
     pub(super) setting: Option<Task<()>>,
     grants: Vec<outside::Granted>,
     listener: Option<Task<()>>,
@@ -71,12 +85,16 @@ impl Shell {
             layer.offers_deeper = source.is_some_and(|s| s.offers_deeper());
         });
         let owner = &self.store.state.downloads.value;
-        if owner.loaded {
+        let loaded = owner.loaded;
+        // A background transfer can update the feed before its first page.
+        // That page only emits rows whose revision changed since the update.
+        if loaded || (cfg!(windows) && !owner.rows.is_empty()) {
             self.set_downloads(
                 owner.rows.iter().map(|d| Self::download_row(d)).collect(),
                 cx,
             )
-        } else {
+        }
+        if !loaded {
             self.download_call(
                 String::new(),
                 DownloadCall::List {
@@ -94,6 +112,9 @@ impl Shell {
         self.cancel_voice(cx);
         self.quiet(cx);
         self.connected.agent = Default::default();
+        self.connected.behind = None;
+        self.connected.later.clear();
+        self.connected.talks.clear();
         self.connected.workflow = Default::default();
         self.connected.map = Default::default();
         self.connected.watch = Default::default();
@@ -109,6 +130,7 @@ impl Shell {
         self.show_panel(None, cx);
         self.connected.permission_reply = None;
         self.expire_outside(cx);
+        self.leave_sessions(cx);
     }
     pub fn work_ready(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.connected.agent.document.is_none() {
@@ -118,15 +140,24 @@ impl Shell {
     }
     pub(super) fn project_runs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.restore_agent(window, cx);
+        self.tell_visits(cx);
+        self.follow_road(cx);
         self.project_workflow(window, cx);
+        self.find_sight(cx);
+        if self.aside_out() {
+            self.tell_dialogue(cx);
+        }
     }
     pub(super) fn project_work(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.read_sessions(cx);
         self.load_watches(cx);
         self.project_places(cx);
         self.project_pieces(cx);
         self.restore_agent(window, cx);
+        self.follow_road(cx);
         self.restore_map(cx);
         self.project_workflow(window, cx);
+        self.find_sight(cx);
         if let Some(id) = self.connected.open_task
             && {
                 let p = &self.store;
@@ -153,6 +184,8 @@ impl Shell {
     pub fn connect_outside(&mut self, outside: outside::Outside, cx: &mut Context<Self>) {
         let mut changed = outside.changes();
         self.connected.outside = Some(outside.clone());
+        self.find_agents(cx);
+        self.read_sessions(cx);
         self.connected.listener = Some(cx.spawn(async move |this, cx| loop {
             if let Ok(rows) = outside.grants().await
                 && this
@@ -179,9 +212,12 @@ impl Shell {
             D::Cancelling => Got::Stopping,
             D::Finalizing => Got::Finishing,
             D::Paused => Got::Paused,
+            D::PausedRestart if d.can_restart => Got::PausedRestart,
+            D::PausedRestart => Got::NeedsLink,
             D::Held => Got::Held,
             D::Completed => Got::Done,
             D::Cancelled => Got::Stopped,
+            D::Interrupted if cfg!(windows) => Got::Stopped,
             D::Failed | D::Interrupted => Got::Failed(
                 d.error
                     .map(zephium_host::downloads::message)
@@ -221,6 +257,7 @@ impl Shell {
             let at = self.downloads.partition_point(|old| old.id > row.id);
             if let Some(old) = self.downloads.get_mut(at).filter(|old| old.id == row.id) {
                 if row.just_ended(old) {
+                    self.heard.download(&row);
                     came.push(row.id.clone());
                     ended = Some(row.id.clone());
                 }
@@ -246,6 +283,10 @@ impl Shell {
                 if self.connected.replies.contains_key(id.as_ref()) {
                     return;
                 }
+                let taking_pause = self
+                    .downloads
+                    .iter()
+                    .any(|row| row.id == *id && row.got == downloads::Got::PausedRestart);
                 let (tx, rx) = tokio::sync::oneshot::channel();
                 self.downloads(
                     DownloadCall::Restart { id: id.to_string() },
@@ -261,16 +302,29 @@ impl Shell {
                         let reply = rx.await;
                         let _ = weak.update_in(cx, |s, w, cx| {
                             s.connected.replies.remove(&key);
+                            // Taking the address removes the old pause. Its removal
+                            // may reach the list before this reply.
                             if s.store.scope().0 != scope
-                                || !s.downloads.iter().any(|r| r.id.as_ref() == key)
+                                || (!taking_pause
+                                    && !s.downloads.iter().any(|r| r.id.as_ref() == key))
                             {
                                 return;
                             }
-                            if let Ok(DownloadResponse::Restart(url)) = reply {
-                                s.open_from_place(url.0, String::new(), w, cx)
-                            } else {
-                                s.show_panel(Some(places::Panel::Downloads), cx);
-                                s.prompt_address(true, w, cx)
+                            match reply {
+                                Ok(DownloadResponse::Restart(url)) => {
+                                    s.open_from_place(url.into_string(), String::new(), w, cx)
+                                }
+                                Ok(DownloadResponse::Error {
+                                    error: zephium_core::downloads::DownloadError::Source,
+                                }) => {
+                                    let words = "This link can’t be used again. Paste a new one.";
+                                    s.notice(words, cx);
+                                    s.ask_new_link(w, cx)
+                                }
+                                Ok(DownloadResponse::Error { error }) => {
+                                    s.notice(zephium_host::downloads::message(error), cx)
+                                }
+                                _ => s.notice("Couldn’t start the download again.", cx),
                             }
                         });
                     }),
@@ -289,6 +343,8 @@ impl Shell {
         self.download_call(id.to_string(), call, cx)
     }
     fn download_call(&mut self, id: String, call: DownloadCall, cx: &mut Context<Self>) {
+        let scope = self.store.scope().0;
+        let open = matches!(call, DownloadCall::Open { .. });
         if self.connected.replies.contains_key(&id) {
             return;
         }
@@ -313,6 +369,13 @@ impl Shell {
                         }
                         Err(_) if !id.is_empty() => {
                             s.notice("The download could not be changed", cx)
+                        }
+                        Ok(DownloadResponse::Located(path))
+                            if open
+                                && s.store.scope().0 == scope
+                                && zephium_host::documents::pdf(&path) =>
+                        {
+                            s.open_document(path, (0, 0))
                         }
                         Ok(value) => s.receive_downloads(&value, cx),
                         _ => {}
