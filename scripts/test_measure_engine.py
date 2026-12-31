@@ -13,8 +13,8 @@ run = runpy.run_path(str(Path(__file__).with_name("measure-engine.py")))["run"]
 
 
 class ScaledClick(unittest.TestCase):
-    def replay(self, hits, misses, shutdown=("clean",), delay=0):
-        replies = ("ready", "empty", "opaque", "draws 0", "draws 1", "side-drag",
+    def replay(self, hits, misses, shutdown=("clean",), delay=0, startup_delay=0):
+        replies = ("interactive", "ready", "empty", "opaque", "draws 0", "draws 1", "side-drag",
                    "sidebar", "canvas", "normal", "renderers []", "pair 2", "renderers []",
                    "scale", "input", "single", "side-drag", "panel", "split", "split-drag",
                    "closed", "renderers []") + shutdown
@@ -26,7 +26,11 @@ class ScaledClick(unittest.TestCase):
 
         def clock():
             nonlocal elapsed
-            if app.stdin.getvalue().endswith("quit\n"):
+            if not app.stdin.getvalue():
+                elapsed += startup_delay
+            elif app.stdin.getvalue().endswith("input\n"):
+                elapsed += 0.5
+            elif app.stdin.getvalue().endswith("quit\n"):
                 elapsed += delay
             return elapsed
 
@@ -38,7 +42,7 @@ class ScaledClick(unittest.TestCase):
 
     def test_exactly_one_trusted_hit(self):
         self.replay(1, 0)
-        for hits, misses in ((0, 1), (2, 0), (1, 1)):
+        for hits, misses in ((0, 0), (0, 1), (2, 0), (1, 1)):
             with self.subTest(hits=hits, misses=misses), self.assertRaisesRegex(RuntimeError, "scaled click"):
                 self.replay(hits, misses)
 
@@ -54,3 +58,7 @@ class ScaledClick(unittest.TestCase):
     def test_shutdown_deadline_applies_even_with_queued_output(self):
         with self.assertRaisesRegex(RuntimeError, "Timed out"):
             self.replay(1, 0, ("draws 0",) * 20 + ("clean",), delay=1)
+
+    def test_queued_events_cannot_extend_the_startup_deadline(self):
+        with self.assertRaisesRegex(RuntimeError, "No response during startup"):
+            self.replay(1, 0, startup_delay=12)

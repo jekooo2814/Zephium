@@ -99,15 +99,22 @@ def run(folder, server):
     def failed(line):
         return line in ("exit", "failed", "unknown") or line.startswith("slow")
 
+    def receive(end, error):
+        # A zero timeout still accepts queued output after the deadline.
+        remaining = end - time.monotonic()
+        if remaining <= 0:
+            raise RuntimeError(error)
+        try:
+            return events.get(timeout=remaining)
+        except queue.Empty:
+            raise RuntimeError(error) from None
+
     def step(name, expected=None):
         if name:
             print(name, file=app.stdin, flush=True)
         end = min(deadline, time.monotonic() + 22)
         while True:
-            try:
-                line = events.get(timeout=max(0, end - time.monotonic()))
-            except queue.Empty:
-                raise RuntimeError(f"No response during {name or 'startup'}") from None
+            line = receive(end, f"No response during {name or 'startup'}")
             if line is None or failed(line):
                 raise RuntimeError(f"Check failed during {name or 'startup'}")
             if line.split(" ", 1)[0] == (expected or name):
@@ -191,18 +198,13 @@ def run(folder, server):
         # Drain through EOF: the shell can report failure after its clean marker.
         end = time.monotonic() + 10
         clean = False
-        while time.monotonic() < end:
-            try:
-                line = events.get(timeout=max(0, end - time.monotonic()))
-            except queue.Empty:
-                raise RuntimeError("Timed out during engine shutdown") from None
+        while True:
+            line = receive(end, "Timed out during engine shutdown")
             if line is None:
                 break
             if failed(line):
                 raise RuntimeError("Engine measurement failed during shutdown")
             clean |= line == "clean"
-        else:
-            raise RuntimeError("Timed out during engine shutdown")
         status = app.wait(timeout=max(0, end - time.monotonic()))
         clicks = counts()
         if status or not clean or clicks["hit"] != 1 or clicks["miss"] or pair != "pair 2":
