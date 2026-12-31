@@ -46,11 +46,21 @@
             const text = `${title}`;
             if (options != null && typeof options !== "object" && typeof options !== "function")
                 throw new TypeError("Notification options must be an object");
-            const body = options?.body;
+            const rawBody = options?.body;
+            const body = rawBody === undefined ? "" : `${rawBody}`;
+            const data = options?.data;
+            const renotify = options?.renotify;
+            const silent = options?.silent;
+            const tag = options?.tag;
+            const hasTag = tag !== undefined && `${tag}` !== "";
+            if (silent && options?.vibrate !== undefined)
+                throw new TypeError("Silent notifications cannot vibrate");
+            if (renotify && !hasTag)
+                throw new TypeError("Renotify requires a non-empty tag");
             Object.defineProperties(this, {
                 title: {value: text.slice(0,240).toWellFormed()},
-                body: {value: (body === undefined ? "" : `${body}`).slice(0,720).toWellFormed()},
-                data: {value: structuredClone(options?.data ?? null)}
+                body: {value: body.slice(0,720).toWellFormed()},
+                data: {value: structuredClone(data ?? null)}
             });
             if (permission !== "granted") {
                 queueMicrotask(() => this.dispatchEvent(new Event("error")));

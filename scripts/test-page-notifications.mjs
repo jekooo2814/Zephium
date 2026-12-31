@@ -32,6 +32,14 @@ assert.throws(() => new Notice("Invalid", {body: Symbol()}), {name: "TypeError"}
 assert.throws(() => new Notice("Invalid", false), {name: "TypeError"});
 assert.equal(new Notice("Empty", null).body, "");
 assert.equal(new Notice("Explicit", {body: null}).body, "null");
+for (const options of [
+    {renotify: true}, {renotify: true, tag: ""},
+    {silent: true, vibrate: 0}, {silent: true, vibrate: []}
+]) {
+    assert.throws(() => new Notice("Invalid", options), {name: "TypeError"});
+}
+assert.doesNotThrow(() => new Notice("Tagged", {renotify: true, tag: "news"}));
+assert.doesNotThrow(() => new Notice("Quiet", {silent: true, vibrate: undefined}));
 const blocked = new Notice("Updates", {body: "Ready", data: 42});
 let errors = 0;
 blocked.onerror = () => errors++;
