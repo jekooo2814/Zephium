@@ -11,9 +11,10 @@ use gpui::{
 use gpui_component::input::{InputEvent, InputState};
 use zephium_core::search::SearchEngine;
 use zephium_ui::material::{Lit as _, Reach, Relief};
-use zephium_ui::movement::Opening;
-use zephium_ui::parts::field::{body, tall, Field, Found, Hang, Rest, Under, Writing};
-use zephium_ui::parts::{KeyHint, Lead, ListRow, Typed as _};
+use zephium_ui::movement::{pointer_when, Opening};
+use zephium_ui::parts::field::under::{pad, place, under, Hit, Hits};
+use zephium_ui::parts::field::{body, Field, Hang, Rest, Under, Writing};
+use zephium_ui::parts::{KeyHint, Lead, Typed as _};
 use zephium_ui::sign::{Glyph, Sign};
 use zephium_ui::tokens::{motion, radius, size, space, text, ActiveLook as _};
 
@@ -100,7 +101,11 @@ impl Shell {
         }
     }
 
-    fn open_trial(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<InputState> {
+    pub(in crate::shell) fn open_trial(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<InputState> {
         let reduce = self.reduce();
         let input = self.trial_input(window, cx);
         if let Some(start) = &mut self.everyday.start {
@@ -146,35 +151,12 @@ impl Shell {
         }
     }
 
-    /// Letters go to the field wherever one is in the last step.
-    pub(super) fn trial_key(
-        &mut self,
-        e: &KeyDownEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let here = self
-            .places
-            .hands
-            .middle
-            .focus
-            .as_ref()
-            .is_some_and(|focus| focus.is_focused(window));
-        if !here || !self.at_the_field() || e.keystroke.modifiers.modified() {
-            return;
+    /// Letters go to the field wherever one is in the last step: the system's
+    /// text input brings them there.
+    pub(super) fn trial_key(&mut self, e: &KeyDownEvent, _: &mut Window, _: &mut Context<Self>) {
+        if !(e.keystroke.modifiers.platform || e.keystroke.modifiers.control) {
+            self.typing.taken = false;
         }
-        let Some(typed) = e.keystroke.key_char.clone() else {
-            return;
-        };
-        if typed.trim().is_empty() || typed.chars().any(char::is_control) {
-            return;
-        }
-        let input = self.open_trial(window, cx);
-        input.update(cx, |input, cx| {
-            let words = format!("{}{typed}", input.value());
-            input.set_value(words, window, cx);
-        });
-        cx.stop_propagation();
     }
 
     pub(super) fn try_step(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -229,7 +211,7 @@ impl Shell {
     }
 
     /// What Return does with these words.
-    fn trial_row(&self, words: &str) -> ListRow {
+    fn trial_row(&self, words: &str) -> Hit {
         let example = EXAMPLES.iter().find(|(_, w, _)| *w == words);
         let sign = match example {
             Some((sign, _, _)) => *sign,
@@ -243,7 +225,7 @@ impl Shell {
             Sign::Agent => "Do this for me".to_owned(),
             _ => format!("Search {}", engine.unwrap_or_default().name()),
         };
-        ListRow::new("trial-row", name)
+        Hit::new("trial-row", name)
             .lead(Glyph::new(sign).size(size::icon_m()))
             .end(KeyHint("↩".into()))
     }
@@ -269,7 +251,6 @@ impl Shell {
             point(-rim, -up - px(1.)),
             point(whole.width + rim, whole.height + rim),
         );
-        let rows = if words.is_empty() { 0. } else { 1. };
         let hang = Hang {
             well,
             whole: well,
@@ -277,8 +258,7 @@ impl Shell {
             beside: px(0.),
             corners: (None, None),
             over: None,
-            tall: tall(size::control_l() * rows),
-            below: px(0.),
+            piece: None,
         };
         let rest = Rest {
             lead: Lead::Sign(Sign::Search),
@@ -293,26 +273,29 @@ impl Shell {
             typed: !words.is_empty(),
             hint: HINT.into(),
         };
-        let mut field = Field::new(hang, rest, writing).on_open(act(cx, |this, window, cx| {
+        let field = Field::new(hang, rest, writing).on_open(act(cx, |this, window, cx| {
             this.open_trial(window, cx);
         }));
-        if !words.is_empty() {
+        let found = (!words.is_empty()).then(|| {
             let row = self.trial_row(&words).on_press(act(cx, |this, window, cx| {
                 this.leave_for_the_field(true, window, cx)
             }));
-            field = field.part(Found::new("trial-found", vec![row], 0, false));
-        }
+            let at = place(&hang, Hit::height() + pad() * 2.);
+            let hits = Hits::new("trial-found", vec![vec![row]], 0, false);
+            under(at, open, div().p(pad()).child(hits), window, cx)
+        });
         Some(
             div()
                 .absolute()
                 .inset_0()
                 .child(body(hang, Under::Own))
-                .child(field)
+                .children(found.map(|found| pointer_when(self.at_the_field(), found)))
+                .child(pointer_when(self.at_the_field(), field))
                 .into_any_element(),
         )
     }
 
-    fn at_the_field(&self) -> bool {
+    pub(in crate::shell) fn at_the_field(&self) -> bool {
         let start = self.everyday.start.as_ref();
         start.is_some_and(|s| s.step() == Step::Try)
     }

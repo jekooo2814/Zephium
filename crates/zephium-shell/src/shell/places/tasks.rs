@@ -177,7 +177,7 @@ impl Shell {
             .pb(space::s32())
             .into_any_element()
         };
-        let compose = self.render_compose(narrow, window, cx);
+        let compose = self.compose_field(narrow, window, cx);
         let apart = self.lists_in_card(super::Panel::Tasks);
         let head = div()
             .flex()
@@ -398,6 +398,10 @@ impl Shell {
             .id(SharedString::from(format!("work-{id}")))
             .role(gpui::Role::ListItem)
             .aria_label(SharedString::from(format!("{}, {detail}", task.title)))
+            .aria_selected(cursor)
+            .when(cursor && window.last_input_was_keyboard(), |el| {
+                el.aria_active_descendant()
+            })
             .flex()
             .items_center()
             .gap(space::s12())

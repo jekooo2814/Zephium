@@ -127,6 +127,7 @@ impl Canvas {
         let mut pages = std::mem::take(&mut self.placements);
         let mut prepared = std::mem::take(&mut self.prepared);
         prepared.reserve(visible.len());
+        self.stills.clear();
         for &id in visible {
             let Some(card) = self.shown(id) else {
                 continue;
@@ -185,6 +186,10 @@ impl Canvas {
                         order: prepared.len(),
                     });
                 }
+            } else if self.travel.is_none()
+                && let Some(slot) = self.cards.still(&frame)
+            {
+                self.stills.push((id, slot));
             }
             let view = if detail != Detail::Full {
                 None
@@ -240,12 +245,12 @@ impl Canvas {
         if self.opened.is_none() {
             for page in &pages {
                 let at = bounds(page.clip);
-                let mut guard =
-                    if !page.moving && !self.moves_by_hand() && self.cards.interactive(page.id) {
-                        self.page_input(page.id, cx)
-                    } else {
-                        self.guard(cx)
-                    };
+                let rests = !page.moving && !self.moves_by_hand();
+                let mut guard = if rests && self.cards.interactive(page.id) {
+                    self.page_input(page.id, cx)
+                } else {
+                    self.guard(rests.then_some((page.id, page.bounds)), cx)
+                };
                 guard.prepaint_as_root(at.origin, at.size.into(), window, cx);
                 prepared[page.order].guard = Some(guard);
             }
@@ -277,8 +282,12 @@ impl Canvas {
                 let at = project(self.shown_shape(shape));
                 self.cards.group(shape, at, zoom, window, cx);
             }
+            let end = |id: Id| {
+                let other = || self.scene.others.iter().find(|(other, _)| *other == id);
+                self.shown(id).or_else(|| Some(other()?.1))
+            };
             for &(a, b) in &self.scene.connections {
-                if let (Some(a), Some(b)) = (self.shown(a), self.shown(b)) {
+                if let (Some(a), Some(b)) = (end(a), end(b)) {
                     let (a, b) = (project(a), project(b));
                     if join(a, b).overlaps(self.viewport) {
                         self.cards.link(a, b, window, cx);
@@ -358,10 +367,12 @@ impl Canvas {
                     this.first_press = None;
                 }
             }))
+            // A pinch over a page on the canvas is the canvas's.
+            .on_pinch(cx.listener(Self::pinch))
             .into_any_element()
     }
 
-    fn guard(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn guard(&self, page: Option<(Id, Rect)>, cx: &mut Context<Self>) -> AnyElement {
         div()
             .id("guard")
             .size_full()
@@ -369,7 +380,15 @@ impl Canvas {
             .on_scroll(cx.listener(Self::scroll))
             .on_pinch(cx.listener(Self::pinch))
             .on_mouse_move(cx.listener(Self::point))
-            .on_mouse_down(gpui::MouseButton::Left, cx.listener(Self::down))
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(move |this, e, window, cx| {
+                    this.down(e, window, cx);
+                    if let Some((id, page)) = page {
+                        this.press_page(id, page, e);
+                    }
+                }),
+            )
             .on_mouse_down(gpui::MouseButton::Middle, cx.listener(Self::down))
             .when_some(self.hand_shape(), |el, shape| el.cursor(shape))
             .into_any_element()

@@ -2,13 +2,13 @@
 
 mod against;
 mod draw;
+pub(in crate::shell) mod extra;
 mod find;
 mod glance;
 mod local;
 pub(super) mod models;
 mod quick;
 mod sites;
-mod today;
 
 use std::collections::VecDeque;
 use std::ops::Range;
@@ -25,10 +25,11 @@ use zephium_ui::sign::Sign;
 use zephium_ui::tokens::motion;
 
 use super::search::Mode;
+use super::typing::Lands;
 use super::{Place, SearchAsked, Shell};
 use crate::model::{CardId, CardKind, Origin, ResourceId, WorkspaceId};
 
-pub use today::civil;
+pub use zephium_host::contract::civil;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Target {
@@ -70,6 +71,8 @@ pub enum Pick {
     Record,
     Talk,
     Agent(String),
+    /// Something is handed to an agent that works on files.
+    Hand(super::sessions::Handed),
 }
 
 /// One thing Return or a press does.
@@ -95,29 +98,37 @@ pub struct FieldState {
     pub input: Entity<InputState>,
     pub target: Target,
     pub rows: Vec<Row>,
-    local: Option<(zephium_search::ProfileId, u64, zephium_search::Field)>,
+    reader: Option<(
+        zephium_search::ProfileId,
+        u64,
+        std::rc::Rc<zephium_find::words::Reader>,
+    )>,
     notes: Option<gpui::Task<()>>,
     pub(super) suggestions: Option<gpui::Task<()>>,
     /// What the last amount of money typed here comes to.
     pub(super) rate: Option<(String, zephium_search::InstantAnswer)>,
     pub highlight: usize,
     /// The keyboard chose the row, not the pointer.
-    by_keys: bool,
+    pub by_keys: bool,
     /// What the words would do with the switch the other way.
     other: Option<Pick>,
     /// The offer of an empty workspace that the keyboard or pointer is on.
     pub tile: Option<usize>,
     /// The person is in the field. A menu of it may have the keyboard.
     pub open: bool,
+    /// It is closed and has the keyboard: the first letter opens it.
+    waits: bool,
+    /// A new workspace is on its way. What is typed until it is there is
+    /// meant for it, and not for the one that is still shown.
+    begins: Option<WorkspaceId>,
     /// The search mode chosen with Tab, over the one the words suggest.
     pub mode: Option<Mode>,
     /// Searching or the agent, when chosen over what the words suggest.
     pub agent: Option<bool>,
     /// The suggestions put away with Escape, the words kept.
     pub folded: bool,
-    /// How far the field is open, and how high.
+    /// How far the field is open.
     opening: Opening,
-    tall: Spring,
     /// What is under the line: how far it has come, how high it is, what it is
     /// and how much of that is seen.
     under: Opening,
@@ -131,6 +142,18 @@ pub struct FieldState {
     pub(super) frame: Option<zephium_page_surface::MaterialCard>,
     /// The one site the words go to.
     site: Option<String>,
+    /// What the service adds to this one search.
+    extra: Option<zephium_search::Extra>,
+    /// The word that chose the site or the source, as it was typed.
+    typed_for: Option<String>,
+    /// What the service offers, as it said last.
+    pub(super) offers: Option<zephium_search::Offers>,
+    pub(super) offers_at: Option<std::time::Instant>,
+    offering: Option<gpui::Task<()>>,
+    /// The page the words were for before they were turned to the agent.
+    turned: Option<CardId>,
+    /// The page in front does not come along with the question.
+    alone: bool,
     /// The answer that what is found is to stand beside.
     against: Option<CardId>,
     pub(super) models: models::Choice,
@@ -159,7 +182,7 @@ impl FieldState {
             input,
             target: Target::New,
             rows: Vec::new(),
-            local: None,
+            reader: None,
             notes: None,
             suggestions: None,
             rate: None,
@@ -168,11 +191,12 @@ impl FieldState {
             other: None,
             tile: None,
             open: false,
+            waits: false,
+            begins: None,
             mode: None,
             agent: None,
             folded: false,
             opening: Opening::field(),
-            tall: Spring::at(0., motion::open()),
             under: Opening::field(),
             under_tall: Spring::at(0., motion::open()),
             shows: draw::Shows::Nothing,
@@ -182,6 +206,13 @@ impl FieldState {
             #[cfg(windows)]
             frame: None,
             site: None,
+            extra: None,
+            typed_for: None,
+            offers: None,
+            offers_at: None,
+            offering: None,
+            turned: None,
+            alone: false,
             against: None,
             models,
             attached: Vec::new(),
@@ -216,8 +247,15 @@ impl FieldState {
     pub fn focus(&mut self, window: &mut Window, cx: &mut gpui::App) {
         // Only the open field has an editor to take the keys.
         self.open = true;
+        self.waits = false;
         self.models.open = false;
         self.folded = false;
+        self.input.update(cx, |s, cx| s.focus(window, cx));
+    }
+
+    /// Has the keyboard without opening over what lies there.
+    fn wait(&mut self, window: &mut Window, cx: &mut gpui::App) {
+        self.waits = true;
         self.input.update(cx, |s, cx| s.focus(window, cx));
     }
 
@@ -235,7 +273,7 @@ impl FieldState {
         // What it found is drawn until it has closed.
         self.notes = None;
         self.suggestions = None;
-        self.local = None;
+        self.reader = None;
         self.open = false;
         self.tile = None;
         self.folded = false;
@@ -250,6 +288,10 @@ impl FieldState {
         self.mode = None;
         self.agent = None;
         self.site = None;
+        self.extra = None;
+        self.typed_for = None;
+        self.turned = None;
+        self.alone = false;
         self.against = None;
         self.attached.clear();
     }
@@ -285,10 +327,12 @@ impl FieldState {
         if Some(at) == self.at {
             return;
         }
-        let kept = self
+        let mut kept = self
             .draft(cx)
             .filter(|d| Some(&d.text) != self.address.as_ref());
         self.address = None;
+        let begins = self.begins.take_if(|old| *old != at.workspace);
+        let carried = begins.filter(|_| self.open).and_then(|_| kept.take());
         if let Some(previous) = self.at.replace(at) {
             self.take(previous);
             if let Some(d) = kept {
@@ -296,7 +340,7 @@ impl FieldState {
                 self.drafts.truncate(MAX_FIELD_DRAFTS);
             }
         }
-        let next = self.take(at);
+        let next = carried.or_else(|| self.take(at));
         self.suggestions = None;
         self.rows.clear();
         self.highlight = 0;
@@ -351,7 +395,7 @@ impl Shell {
         if let Some(at) = self.field.glance.filter(|_| self.glancing(cx))
             && let Some(id) = self.glances().get(at).copied()
         {
-            return self.press_glance(id, window, cx);
+            return self.pick(Pick::Card(id), window, cx);
         }
         let pick = self
             .field
@@ -372,6 +416,7 @@ impl Shell {
     ) {
         match event {
             InputEvent::Change => {
+                self.field.waits = false;
                 self.site_typed(window, cx);
                 self.save_field(cx);
                 self.field.folded = false;
@@ -395,9 +440,12 @@ impl Shell {
             }
             InputEvent::PressEnter { .. } => self.accept_field(window, cx),
             InputEvent::Blur => {
+                // It still has the keyboard when only the window lost it.
+                self.field.waits &= self.field.focused(window, cx);
                 self.field.suggestions = None;
                 self.left_field(window, cx);
             }
+            InputEvent::Focus if self.field.waits => {}
             InputEvent::Focus => {
                 self.field.folded = false;
                 self.field.open = true;
@@ -466,6 +514,7 @@ impl Shell {
             self.recall();
             if !self.field.open {
                 self.field.anew();
+                self.read_offers(cx);
             }
             self.field.target = Target::Page(id);
             self.field.open = true;
@@ -501,6 +550,7 @@ impl Shell {
         self.recall();
         if !self.field.open {
             self.field.anew();
+            self.read_offers(cx);
         }
         self.field.target = Target::New;
         self.field.open = true;
@@ -543,41 +593,113 @@ impl Shell {
         self.suggest(cx);
     }
 
-    /// Writing on the canvas writes in the chosen note, else in the field.
-    pub(super) fn type_on_canvas(
+    /// From here on what is typed belongs to the workspace that is coming.
+    pub(super) fn field_for_new(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.field.open {
+            self.field.close(window, cx);
+        }
+        self.focus_canvas(window, cx);
+        self.field.begins = self.workspace();
+    }
+
+    /// It is there. The one before keeps nothing of what was typed for it.
+    pub(super) fn field_in_new(
+        &mut self,
+        old: Option<WorkspaceId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.field.open && !self.field.text(cx).is_empty() {
+            self.sync_field(window, cx);
+            if let Some(workspace) = old.filter(|old| Some(*old) != self.workspace()) {
+                let place = FieldPlace {
+                    workspace,
+                    page: None,
+                };
+                self.enqueue(crate::model::Ask::Draft(place, String::new()));
+            }
+            self.save_field(cx);
+            self.suggest(cx);
+        }
+        self.field.begins = None;
+        self.wait_in_field(window, cx);
+    }
+
+    /// In a workspace with nothing in it the keyboard is in the field, as in
+    /// a new tab. A private window begins like that.
+    pub(super) fn wait_in_field(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.place != Place::Canvas
+            || !self.cards().is_empty()
+            || (self.is_today() && !self.store.link.private)
+            || self.field.open
+        {
+            return;
+        }
+        self.field.target = Target::New;
+        self.sync_field(window, cx);
+        if self.field.text(cx).is_empty() {
+            self.field.wait(window, cx);
+        } else {
+            self.focus_canvas(window, cx);
+        }
+        cx.notify();
+    }
+
+    /// A key that reached the window from the canvas. A number may answer
+    /// what a chosen session asks; else the key is free to write, and the
+    /// system's text input brings what it writes.
+    pub(super) fn canvas_key(
         &mut self,
         key: &gpui::Keystroke,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let m = key.modifiers;
-        let Some(text) = key.key_char.clone().filter(|t| {
-            !t.trim().is_empty()
-                && !t.chars().any(char::is_control)
-                && !(m.platform || m.control || m.alt || m.function)
-        }) else {
-            return false;
-        };
         if self.place != Place::Canvas || !self.canvas.read(cx).focus_handle(cx).is_focused(window)
         {
             return false;
         }
+        let plain = !(key.modifiers.platform || key.modifiers.control || key.modifiers.alt);
+        if plain
+            && let Some(text) = &key.key_char
+            && self.session_answers(text, window, cx)
+        {
+            return true;
+        }
+        self.typing.taken = false;
+        false
+    }
+
+    /// Writing on the canvas writes in what is chosen there, else in the
+    /// field.
+    pub(super) fn canvas_writing(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Lands {
+        if let Some(said) = self.session_writing(window, cx) {
+            return Lands::Lines(said);
+        }
         let chosen = self.canvas.read(cx).selection.focus.map(CardId::from);
+        // Nor in a note of the workspace they are leaving.
         if let Some(note) = chosen
+            .filter(|_| self.field.begins.is_none())
             .and_then(|id| self.notes.get(&id))
             .map(|v| v.0.clone())
         {
-            note.update(cx, |n, cx| n.write(text, window, cx));
-            return true;
+            return note.update(cx, |note, cx| note.writing(window, cx));
         }
         // Typing on the canvas starts afresh; a draft there is replaced.
         self.new_field(window, cx);
-        self.field.input.update(cx, |s, cx| {
-            s.set_value(text, window, cx);
-        });
+        let field = self.field.input.clone();
+        field.update(cx, |s, cx| s.set_value("", window, cx));
         self.save_field(cx);
-        self.suggest(cx);
-        true
+        Lands::Line(field)
+    }
+
+    /// Says which suggestion the arrows came to. The keyboard stays in the
+    /// words, so a screen reader is not there to see it.
+    fn say_suggestion(&mut self, cx: &mut Context<Self>) {
+        let (at, of) = (self.field.highlight, self.field.rows.len());
+        if let Some(row) = self.field.rows.get(at) {
+            let words = format!("{}, {} of {of}", row.name, at + 1);
+            self.announce(&words, cx);
+        }
     }
 
     pub(super) fn suggest(&mut self, cx: &mut Context<Self>) {
@@ -596,7 +718,7 @@ impl Shell {
             words if self.field.site.is_some() && words.len() <= 4096 => {
                 self.offer_site(words, here).unwrap_or_default()
             }
-            "" if here => self.offer_recent(),
+            "" if here && !self.agent_first() => self.offer_recent(),
             "" => Vec::new(),
             // The open page's own address, as the field was given it.
             words if !here && Some(words) == self.field.address.as_deref() => Vec::new(),
@@ -620,7 +742,7 @@ impl Shell {
                 at,
                 Row {
                     pick: Pick::Talk,
-                    lead: Lead::Sign(Sign::Agent),
+                    lead: super::creature::lead(),
                     name: "Ask about this page".into(),
                     detail: "Open beside the page".into(),
                     tag: None,
@@ -629,6 +751,20 @@ impl Shell {
         }
         if everywhere && !self.store.link.private {
             self.local_choices(words, here, &mut rows, cx);
+        }
+        if everywhere && let Some(handed) = self.hands_on(words) {
+            let (maker, who) = super::sessions::known(&handed.to);
+            let row = Row {
+                lead: Lead::Maker(maker),
+                name: match handed.this {
+                    true => format!("Give this to {who}").into(),
+                    false => format!("Start {who}").into(),
+                },
+                detail: handed.words.clone().into(),
+                tag: None,
+                pick: Pick::Hand(handed),
+            };
+            rows.insert(0, row);
         }
         self.field.rows = rows;
         self.field.highlight = 0;
@@ -646,7 +782,7 @@ impl Shell {
     /// serves until then.
     pub(super) fn recall(&mut self) {
         use zephium_host::{contract::Ask, memory::MemoryAsk};
-        let ask = Ask::Memory(MemoryAsk(self.store.scope().0));
+        let ask = Ask::Memory(MemoryAsk::Read(self.store.scope().0));
         // A busy owner is already reading; the next opening asks again.
         let _ = self.store.link.ask(ask);
     }
@@ -722,14 +858,17 @@ impl Shell {
 
     /// Whether the words can go to either, so there is something to switch.
     fn can_turn(&self) -> bool {
-        self.field.target == Target::New && !self.store.link.private && self.field.site.is_none()
+        !self.store.link.private
     }
 
     /// Searching, or asking the agent.
     pub(super) fn turn_agent(&mut self, asks: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.field.suggestions = None;
         self.field.site = None;
+        self.field.extra = None;
+        self.field.typed_for = None;
         self.field.against = None;
+        self.turn_target(asks, window, cx);
         self.field.agent = Some(asks);
         self.field.focus(window, cx);
         self.suggest(cx);
@@ -737,6 +876,36 @@ impl Shell {
             self.suggest_web(window, cx);
         }
         cx.notify();
+    }
+
+    /// Words typed over a page are for that page, but a question is not: they
+    /// go along to a new one, and back when the person turns back.
+    fn turn_target(&mut self, asks: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let to = match (asks, self.field.target) {
+            (true, Target::Page(id)) => {
+                self.field.turned = Some(id);
+                Target::New
+            }
+            (false, Target::New) => match self.field.turned.take() {
+                Some(id) if self.open_page_id() == Some(id) => Target::Page(id),
+                _ => return,
+            },
+            _ => return,
+        };
+        let words = self.field.typed(cx).then(|| self.field.text(cx));
+        if words.is_some() {
+            self.field.clear(window, cx);
+            self.save_field(cx);
+        }
+        if to != Target::New && words.is_none() {
+            // Its own address again, as it was.
+            return self.edit_field(window, cx);
+        }
+        self.field.target = to;
+        self.sync_field(window, cx);
+        if let Some(words) = words {
+            self.write_in_field(&words, window, cx);
+        }
     }
 
     /// Whether the agent is first: the switch stands on Agent.
@@ -749,6 +918,35 @@ impl Shell {
                     ..
                 })
             )
+    }
+
+    /// What was picked for which words comes first the next time.
+    fn learn(&mut self, pick: &Pick, spoken: bool, cx: &gpui::App) {
+        use zephium_find::What;
+        use zephium_host::{contract::Ask, memory::MemoryAsk};
+        let key = match pick {
+            Pick::Go(url) => What::Page(url.clone()).key(),
+            Pick::Card(card) | Pick::Away(_, card) => match self.card_url(*card) {
+                Some(url) => What::Page(url.to_string()).key(),
+                None => return,
+            },
+            Pick::App(id) => What::Own(*id).key(),
+            Pick::Workspace(id) => What::Workspace(*id).key(),
+            Pick::Notebook(id) => What::Note(*id).key(),
+            Pick::Workflow(id) => What::Workflow(*id).key(),
+            Pick::Search { .. } => Some(String::new()),
+            _ => return,
+        };
+        if let Some(key) = key.filter(|_| !self.store.link.private) {
+            let typed = if spoken {
+                String::new()
+            } else {
+                self.field.text(cx)
+            };
+            // Nothing is lost when the owner is busy: it is only a habit.
+            let picked = MemoryAsk::Picked { typed, key };
+            let _ = self.store.link.ask(Ask::Memory(picked));
+        }
     }
 
     pub(super) fn pick(&mut self, pick: Pick, window: &mut Window, cx: &mut Context<Self>) {
@@ -764,13 +962,20 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let target = if spoken {
+        let depth = if spoken {
+            Default::default()
+        } else {
+            self.field_depth()
+        };
+        // What is added is drawn on the canvas, whatever page is open.
+        let target = if spoken || depth != Default::default() {
             Target::New
         } else {
             self.field.target
         };
         let Some(at) = self.field_place() else { return };
         self.show_panel(None, cx);
+        self.learn(&pick, spoken, cx);
         if let Pick::Agent(words) | Pick::Search { words, .. } = &pick
             && let Some(condition) = super::watch::request(words)
         {
@@ -796,6 +1001,10 @@ impl Shell {
                 self.field_mode(cx)
             };
             let query = words.clone();
+            // It is for this one search, and what is left changes with it.
+            if self.field.extra.take().is_some() {
+                self.field.offers_at = None;
+            }
             self.field.close(window, cx);
             if !spoken {
                 self.sent_field(at, &self.field.text(cx), window, cx);
@@ -813,11 +1022,7 @@ impl Shell {
                 },
                 cx,
             );
-            cx.emit(SearchAsked {
-                query,
-                mode,
-                depth: zephium_search::Depth::Engine,
-            });
+            cx.emit(SearchAsked { query, mode, depth });
             self.focus_canvas(window, cx);
             cx.notify();
             return;
@@ -869,6 +1074,16 @@ impl Shell {
             );
             cx.notify();
         };
+        let open = move |this: &mut Self, url, words, cx: &mut Context<Self>| {
+            let page = Intent::Open {
+                content: Open::Page {
+                    url,
+                    title: String::new(),
+                },
+                origin: Origin::Field,
+            };
+            create(this, Ask::Edit(page), words, cx)
+        };
         // Sent words stop being a draft once what they asked for is under way;
         // the agent's only once its run is accepted.
         let mut sent = true;
@@ -912,7 +1127,11 @@ impl Shell {
                 Pick::Go(url) | Pick::Site(url) | Pick::Engine(url) | Pick::Search { url, .. },
                 Target::Page(id),
             ) => {
-                sent = self.pages.borrow_mut().navigate(id, &url);
+                if !self.pages.borrow_mut().navigate(id, &url) {
+                    // A document holds only its file, and a page may have
+                    // gone. The address opens beside it then.
+                    return open(self, url, typed, cx);
+                }
                 self.return_focus(window, cx);
             }
             (
@@ -922,25 +1141,16 @@ impl Shell {
                 | Pick::Engine(url)
                 | Pick::Search { url, .. },
                 Target::New,
-            ) => {
-                return create(
-                    self,
-                    Ask::Edit(Intent::Open {
-                        content: Open::Page {
-                            url,
-                            title: String::new(),
-                        },
-                        origin: Origin::Field,
-                    }),
-                    typed,
-                    cx,
-                );
-            }
+            ) => return open(self, url, typed, cx),
             (Pick::Agent(words), _) => {
                 sent = false;
                 self.field.pending = Some((at, typed.clone()));
+                if !spoken {
+                    // As the piece shows it.
+                    self.field.attached = self.comes_along();
+                }
                 let about = self.attached();
-                self.begin_agent(words, None, (about, true), window, cx)
+                self.begin_agent(words, None, (about, true, false), window, cx)
             }
             (Pick::Beside(id), _) => {
                 self.search.update(cx, |l, cx| l.compare(id, cx));
@@ -976,6 +1186,7 @@ impl Shell {
                 self.flow_intent(super::flow::FlowIntent::Run(id), cx);
             }
             (Pick::Talk, _) => self.open_talk(window, cx),
+            (Pick::Hand(handed), _) => self.give_over(handed, window, cx),
             (Pick::Calendar, _) => self.open_calendar(false, window, cx),
             (Pick::Morning, _) => {
                 self.new_field(window, cx);
@@ -1051,6 +1262,29 @@ impl Shell {
         cx.notify();
     }
 
+    /// After a site's name Tab goes there; else it turns between searching
+    /// and the agent. A binding, as the window's own Tab comes before keys.
+    pub(super) fn field_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.choosing(window, cx) || !self.field.focused(window, cx) {
+            return cx.propagate();
+        }
+        if self.field.waits {
+            self.focus_canvas(window, cx);
+            self.walk_offers("down", window, cx);
+            return;
+        }
+        let words = self.field.text(cx);
+        if self.field.folded {
+            cx.propagate();
+        } else if let Some(site) = self.site_named(&words) {
+            self.field.clear(window, cx);
+            self.turn_site(Some(site), window, cx);
+            self.field.typed_for = Some(words);
+        } else if self.can_turn() {
+            self.turn_agent(!self.agent_first(), window, cx);
+        }
+    }
+
     pub(super) fn field_key(
         &mut self,
         e: &KeyDownEvent,
@@ -1066,28 +1300,27 @@ impl Shell {
         if !self.field.focused(window, cx) {
             return;
         }
-        let words = self.field.text(cx);
-        if key == "tab" && !self.field.folded {
-            // After a site's name it goes there; else Tab turns between
-            // searching and the agent.
-            if let Some(site) = self.site_named(&words) {
-                self.field.clear(window, cx);
-                self.turn_site(Some(site), window, cx);
-            } else if self.can_turn() {
-                self.turn_agent(!self.agent_first(), window, cx);
+        if self.field.waits {
+            // Nothing is under the line: these keys are for what lies here.
+            if matches!(key, "up" | "down" | "escape") {
+                self.focus_canvas(window, cx);
+                if key != "escape" {
+                    self.walk_offers("down", window, cx);
+                }
+                cx.stop_propagation();
+                window.prevent_default();
             }
-            cx.stop_propagation();
-            window.prevent_default();
             return;
         }
+        let words = self.field.text(cx);
         if key == "backspace" && words.is_empty() && self.field.against.is_some() {
             self.compare_no_more(window, cx);
             cx.stop_propagation();
             return;
         }
-        if key == "backspace" && words.is_empty() && self.field.site.is_some() {
-            self.turn_site(None, window, cx);
+        if key == "backspace" && words.is_empty() && self.give_back(window, cx) {
             cx.stop_propagation();
+            window.prevent_default();
             return;
         }
         if words.is_empty() && self.glancing(cx) && self.glance_key(key, window, cx) {
@@ -1130,11 +1363,13 @@ impl Shell {
                     self.field.highlight = (self.field.highlight + 1) % n;
                 }
                 self.field.by_keys = true;
+                self.say_suggestion(cx);
                 cx.stop_propagation();
             }
             "up" if n > 0 && !self.field.folded => {
                 self.field.highlight = (self.field.highlight + n - 1) % n;
                 self.field.by_keys = true;
+                self.say_suggestion(cx);
                 cx.stop_propagation();
             }
             "escape" => {

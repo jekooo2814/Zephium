@@ -1,19 +1,31 @@
 //! An ordered, revisable document. A formula is a short postfix program over
 //! exact decimals, without jumps, recursion or calls.
+mod by;
 mod days;
+mod each;
+mod hands;
 mod known;
-mod layout;
+pub(crate) mod layout;
+mod measures;
 mod world;
 pub use days::{Cost, Costs, Day, Stop};
+use hands::Hands;
+pub use hands::{Hand, Spot};
 pub use known::{Basis, Known, Place};
 pub use layout::{Layout, Shows, Stands, Thing};
+pub use measures::{By, Drawn};
 pub use world::{Appointment, Clock};
+mod parts;
+pub use parts::Chapter;
+mod sold;
 mod sums;
+mod taken;
 mod verdict;
 mod waits;
 pub(crate) mod written;
 use super::comparison::{around, as_written, contains_value, ends_a_range, tells};
 use super::formula::{self, ONE};
+pub use taken::taken;
 pub use waits::{Passed, Wait};
 pub use written::{plainly, spoken, Bar, Item, Named, Row, Section, Span, Style, Words};
 
@@ -501,6 +513,9 @@ pub struct Answer {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     basis: Option<(String, Vec<Citation>)>,
     blocks: Vec<Block>,
+    /// What the person changed by hand.
+    #[serde(default, skip_serializing_if = "Hands::is_empty")]
+    hands: Hands,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -866,7 +881,8 @@ impl Answer {
         request: &str,
     ) -> Result<BTreeMap<u16, Output>> {
         let mut lead = None;
-        let values = self.evaluate(sources, request, &mut lead)?;
+        let mut values = self.evaluate(sources, request, &mut lead)?;
+        self.settle(&mut values, sources, request);
         if let Some(part) = lead {
             require(
                 self.blocks
@@ -878,6 +894,72 @@ impl Answer {
         Ok(values)
     }
 
+    /// The one the figures pick out, where the head takes another: a figure
+    /// that decided nothing marks none of them, also after a setting moves.
+    fn settle(&self, values: &mut BTreeMap<u16, Output>, sources: &[Source], request: &str) {
+        let Some(head) = self.blocks.iter().find_map(|b| match &b.part {
+            Part::Written {
+                section: Section::Title { text },
+            } => Some(text),
+            _ => None,
+        }) else {
+            return;
+        };
+        let picks = |out: &Output| {
+            matches!(
+                out,
+                Output::Table(_, Some(_))
+                    | Output::Comparison {
+                        recommended: Some(_),
+                        ..
+                    }
+            )
+        };
+        if !values.values().any(picks) {
+            return;
+        }
+        // As it was when the head was written.
+        let mut before = self.clone();
+        for block in &mut before.blocks {
+            if let Part::Control { value, .. } = &mut block.part {
+                *value = self.written_for.get(&block.id).map_or(*value, |old| *old);
+            }
+        }
+        let then = match before == *self {
+            true => None,
+            false => before.evaluate(sources, request, &mut None).ok(),
+        };
+        for block in &self.blocks {
+            let Some(now) = values.get_mut(&block.id) else {
+                continue;
+            };
+            let was = then.as_ref().and_then(|then| then.get(&block.id));
+            let (names, pick): (Vec<&str>, _) = match (&block.part, was.unwrap_or(now)) {
+                (Part::Table { columns, .. }, Output::Table(_, Some(pick))) => {
+                    (columns.iter().map(String::as_str).collect(), *pick)
+                }
+                (_, Output::Comparison { rows, recommended }) => {
+                    let Some(pick) = rows
+                        .iter()
+                        .position(|row| Some(row.name.source) == *recommended)
+                    else {
+                        continue;
+                    };
+                    (rows.iter().map(|r| r.name.text.as_str()).collect(), pick)
+                }
+                _ => continue,
+            };
+            if layout::agrees(head, names, pick) {
+                continue;
+            }
+            match now {
+                Output::Table(_, pick) => *pick = None,
+                Output::Comparison { recommended, .. } => *recommended = None,
+                _ => {}
+            }
+        }
+    }
+
     fn evaluate(
         &self,
         sources: &[Source],
@@ -887,6 +969,7 @@ impl Answer {
         require(self.design.as_ref().is_none_or(Design::valid))?;
         require(self.blocks.len() <= 64 && encoded(self)?.len() <= 64 * 1024)?;
         let mut values = BTreeMap::new();
+        let request = &*self.their_words(request);
         let mut ctx = Context {
             request,
             sources,
@@ -1546,7 +1629,8 @@ fn purchase_price(before: &str, after: &str) -> bool {
 fn amounts(text: &str) -> Vec<(String, i128)> {
     let text = formula::joined(text);
     let words: Vec<&str> = text
-        .split(|c: char| c.is_whitespace() || matches!(c, '–' | '—' | '|' | '(' | ')' | ';'))
+        .split(|c: char| c.is_whitespace() || matches!(c, '–' | '—' | '|' | '(' | ')' | ';' | '"'))
+        .filter(|word| !word.is_empty())
         .collect();
     let mut out = Vec::new();
     for (i, word) in words.iter().enumerate() {
@@ -1557,7 +1641,13 @@ fn amounts(text: &str) -> Vec<(String, i128)> {
             let word = at.and_then(|at| words.get(at));
             word.is_some_and(|w| !w.contains(|c: char| c.is_ascii_digit()) && money::currency(w))
         };
-        if money::currency(word) || beside(i.checked_sub(1)) || beside(i.checked_add(1)) {
+        // "1699,00zł" has it right behind the figure.
+        let own = word.trim_start_matches(|c: char| c.is_ascii_digit() || matches!(c, '.' | ','));
+        if money::currency(word)
+            || money::currency(own)
+            || beside(i.checked_sub(1))
+            || beside(i.checked_add(1))
+        {
             for part in word.split(['-', '/']) {
                 if let Some(n) = formula::amount(part) {
                     out.push((word.trim_matches(['.', ',', ':']).to_owned(), n));
@@ -1755,21 +1845,23 @@ fn name_apart(rows: &mut [Vec<Cell>]) {
     }
 }
 
+/// Cuts words that are too long after a whole one.
+fn short(words: &mut String, most: usize) {
+    if words.len() > most {
+        let mut cut = truncate(words, most - 3).0;
+        if let Some(space) = cut.rfind(' ').filter(|n| *n > most / 2) {
+            cut.truncate(space);
+        }
+        *words = cut
+            .trim_end_matches([' ', ',', ';', ':', '-', '('])
+            .to_owned()
+            + "…";
+    }
+}
+
 /// Shortens what is only a little too long and squares a table's rows, so
 /// that its shape is never why a supported part is missing.
 pub(super) fn fit(part: &mut Part) {
-    let short = |words: &mut String, most: usize| {
-        if words.len() > most {
-            let mut cut = truncate(words, most - 3).0;
-            if let Some(space) = cut.rfind(' ').filter(|n| *n > most / 2) {
-                cut.truncate(space);
-            }
-            *words = cut
-                .trim_end_matches([' ', ',', ';', ':', '-', '('])
-                .to_owned()
-                + "…";
-        }
-    };
     match part {
         Part::Text { title, values, .. } => {
             short(title, 160);

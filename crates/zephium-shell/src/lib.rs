@@ -2,11 +2,13 @@
 //! It reads its data and asks for every change through [`model::Product`], and
 //! shows pages through [`pages::Surfaces`].
 
+pub mod clips;
 pub mod launcher;
 pub mod material;
 pub mod media;
 pub mod model;
 pub mod motion;
+pub mod outside;
 pub mod pages;
 mod person;
 mod shell;
