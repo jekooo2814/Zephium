@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """One background window in a disposable profile. Allow a minute after compilation."""
 from collections import Counter
+from contextlib import suppress
 import ctypes
 import http.server
 import json
@@ -223,8 +224,9 @@ def run(folder, server):
             raise RuntimeError("The live pair, scaled click or shutdown did not complete")
     finally:
         stopped.set()
-        if app.poll() is None:
+        with suppress(BrokenPipeError):
             app.stdin.close()
+        if app.poll() is None:
             try:
                 app.wait(timeout=6)
             except subprocess.TimeoutExpired:

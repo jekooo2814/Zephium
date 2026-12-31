@@ -20,6 +20,8 @@ class ScaledClick(unittest.TestCase):
                    "closed", "renderers []") + shutdown
         app = Mock(stdin=StringIO(), stdout=StringIO("".join(f"MEASURE {r}\n" for r in replies)))
         app.wait.return_value = 0
+        self.addCleanup(self.assert_pipe_closed, app.stdin)
+        self.addCleanup(self.assert_pipe_closed, app.stdout)
         server = SimpleNamespace(server_port=1234, lock=threading.Lock(),
                                  count=Counter(hit=hits, miss=misses))
         elapsed = 0
@@ -39,6 +41,9 @@ class ScaledClick(unittest.TestCase):
                 patch("subprocess.Popen", return_value=app), patch("time.sleep"), \
                 patch("sys.stdout", new=StringIO()):
             run(Path("."), server)
+
+    def assert_pipe_closed(self, pipe):
+        self.assertTrue(pipe.closed)
 
     def test_exactly_one_trusted_hit(self):
         self.replay(1, 0)
