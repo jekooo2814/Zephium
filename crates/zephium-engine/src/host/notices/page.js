@@ -30,6 +30,8 @@
     class Notification extends EventTarget {
         static get permission() { return permission; }
         static requestPermission(callback) {
+            if (callback != null && typeof callback !== "function")
+                return Promise.reject(new TypeError("Notification permission callback must be a function"));
             if (permission === "default" && !pending && navigator.userActivation.isActive) {
                 pending = new Promise(resolve => { settle = resolve; });
                 send("ask");

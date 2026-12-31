@@ -22,6 +22,24 @@ function documentWith(secure, topFrame = true) {
     return {env, sent};
 }
 
+// Invalid callbacks reject before the browser receives a permission request.
+{
+    const {env, sent} = documentWith(true);
+    const Notice = env.Notification;
+    assert.equal(await Notice.requestPermission(null), "default");
+    env.navigator.userActivation.isActive = true;
+    const invalid = Notice.requestPermission(3);
+    assert.deepEqual(sent, []);
+    await assert.rejects(invalid, {name: "TypeError"});
+    const answers = [];
+    const pending = Notice.requestPermission(value => answers.push(value));
+    await assert.rejects(Notice.requestPermission({}), {name: "TypeError"});
+    env.__zephiumNoticeResult(0, "granted");
+    assert.equal(await pending, "granted");
+    assert.deepEqual(answers, ["granted"]);
+    assert.deepEqual(sent, [["ask"]]);
+}
+
 assert.equal(documentWith(false).env.Notification, undefined);
 assert.equal(documentWith(true, false).env.Notification, undefined);
 const {env, sent} = documentWith(true);
