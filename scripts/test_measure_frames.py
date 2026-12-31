@@ -23,9 +23,13 @@ for line in sys.stdin:
         if sys.argv[3] != "silent":
             print("MEASURE failed" if sys.argv[3] == "late" else "MEASURE clean", flush=True)
         sys.exit(int(sys.argv[1]))
-    if line.strip() == "pan" and sys.argv[3] == "panel":
-        print("MEASURE panel 12", flush=True)
-        print("MEASURE pan 34", flush=True)
+    if line.strip() in ("pan", "zoom"):
+        if line.strip() == "pan" and sys.argv[3] == "panel":
+            print("MEASURE panel 12", flush=True)
+        sample = "steps 34 drawn 32 on-time 30 late 2 missed 1 draw 3 5 8"
+        if sys.argv[3] == line.strip():
+            sample = "" if line.strip() == "pan" else sample[:-2]
+        print("MEASURE", line.strip(), sample, flush=True)
         continue
     if line.strip() == "pair" and sys.argv[3]:
         print("MEASURE", sys.argv[3], flush=True)
@@ -52,8 +56,8 @@ for line in sys.stdin:
 
     def test_panel_stats_cannot_satisfy_a_pan_request(self):
         output = self.exercise(0, marker="panel")
-        self.assertIn("cards 1 MEASURE pan 34", output)
-        self.assertIn("pair 3 MEASURE pan 34", output)
+        self.assertIn("cards 1 MEASURE pan steps 34", output)
+        self.assertIn("pair 3 MEASURE pan steps 34", output)
 
     def test_failed_shutdown_after_all_frame_samples_fails_the_run(self):
         self.exercise(0)
@@ -64,6 +68,11 @@ for line in sys.stdin:
         for marker in ("silent", "late"):
             with self.subTest(marker=marker), self.assertRaisesRegex(RuntimeError, "shutdown"):
                 self.exercise(0, marker=marker)
+
+    def test_incomplete_motion_cannot_pass_with_a_clean_exit(self):
+        for step in ("pan", "zoom"):
+            with self.subTest(step=step), self.assertRaisesRegex(RuntimeError, step):
+                self.exercise(0, marker=step)
 
     def test_pair_requires_two_presented_pages(self):
         for count in ("0", "1", "20"):

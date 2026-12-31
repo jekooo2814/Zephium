@@ -1,7 +1,7 @@
 """Real-window frames with forty notes and with two live pages, three rounds.
 
 Usage: measure-frames.py <zephium-shell built by perf-report.sh>. Temporary profile only."""
-import http.server, os, subprocess, sys, threading
+import http.server, os, re, subprocess, sys, threading
 from pathlib import Path
 import runpy
 memory = runpy.run_path(str(Path(__file__).with_name("check-app.py")))["memory"]
@@ -35,7 +35,14 @@ with temporary_profile("zephium-frames-") as folder, (folder / "err").open("wb")
                     raise RuntimeError("Frame measurement requires two live pages")
                 print(response); print(f"{scene}: {rss():.0f} MiB resident")
                 for n in range(3):
-                    for how in ("pan", "zoom"): print(f"{scene} {n+1}", ask(how))
+                    for how in ("pan", "zoom"):
+                        sample = ask(how)
+                        if not re.fullmatch(
+                            rf"MEASURE {how} steps [0-9]+ drawn [0-9]+ on-time [0-9]+ "
+                            r"late [0-9]+ missed [0-9]+ draw [0-9]+ [0-9]+ [0-9]+", sample
+                        ):
+                            raise RuntimeError(f"Invalid {how} frame measurement")
+                        print(f"{scene} {n+1}", sample)
             app.stdin.write(b"quit\n"); app.stdin.flush()
             dog.cancel()
             dog = threading.Timer(30, app.kill)
