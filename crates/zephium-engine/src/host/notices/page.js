@@ -60,17 +60,21 @@
             const dir = rawDir === undefined ? "auto" : `${rawDir}`;
             if (dir !== "auto" && dir !== "ltr" && dir !== "rtl")
                 throw new TypeError("Invalid notification direction");
+            const rawLang = options?.lang;
+            const lang = rawLang === undefined ? "" : `${rawLang}`;
             const renotify = options?.renotify;
             const silent = options?.silent;
-            const tag = options?.tag;
-            const hasTag = tag !== undefined && `${tag}` !== "";
+            const rawTag = options?.tag;
+            const tag = rawTag === undefined ? "" : `${rawTag}`;
             if (silent && options?.vibrate !== undefined)
                 throw new TypeError("Silent notifications cannot vibrate");
-            if (renotify && !hasTag)
+            if (renotify && !tag)
                 throw new TypeError("Renotify requires a non-empty tag");
             Object.defineProperties(this, {
                 title: {value: text.slice(0,240).toWellFormed()},
                 dir: {value: dir},
+                lang: {value: lang},
+                tag: {value: tag},
                 body: {value: body.slice(0,720).toWellFormed()},
                 data: {value: structuredClone(data ?? null)}
             });
