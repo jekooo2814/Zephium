@@ -94,7 +94,10 @@ def run(folder, server):
         for line in app.stdout:
             if line.startswith("MEASURE "):
                 events.put(line[8:].strip())
-        events.put("exit")
+        events.put(None)
+
+    def failed(line):
+        return line in ("exit", "failed", "unknown") or line.startswith("slow")
 
     def step(name, expected=None):
         if name:
@@ -105,7 +108,7 @@ def run(folder, server):
                 line = events.get(timeout=max(0, end - time.monotonic()))
             except queue.Empty:
                 raise RuntimeError(f"No response during {name or 'startup'}") from None
-            if line in ("exit", "failed", "unknown") or line.startswith("slow"):
+            if line is None or failed(line):
                 raise RuntimeError(f"Check failed during {name or 'startup'}")
             if line.split(" ", 1)[0] == (expected or name):
                 return line
@@ -185,9 +188,24 @@ def run(folder, server):
         step("close", "closed")
         memory("Closed")
         print("quit", file=app.stdin, flush=True)
-        status = app.wait(timeout=10)
+        # Drain through EOF: the shell can report failure after its clean marker.
+        end = time.monotonic() + 10
+        clean = False
+        while time.monotonic() < end:
+            try:
+                line = events.get(timeout=max(0, end - time.monotonic()))
+            except queue.Empty:
+                raise RuntimeError("Timed out during engine shutdown") from None
+            if line is None:
+                break
+            if failed(line):
+                raise RuntimeError("Engine measurement failed during shutdown")
+            clean |= line == "clean"
+        else:
+            raise RuntimeError("Timed out during engine shutdown")
+        status = app.wait(timeout=max(0, end - time.monotonic()))
         clicks = counts()
-        if status or clicks["hit"] != 1 or clicks["miss"] or pair != "pair 2":
+        if status or not clean or clicks["hit"] != 1 or clicks["miss"] or pair != "pair 2":
             raise RuntimeError("The live pair, scaled click or shutdown did not complete")
     finally:
         if app.poll() is None:
