@@ -171,8 +171,8 @@ def run(folder, server):
                 samples, stop = [], threading.Event()
                 sampler = threading.Thread(target=gpu, args=(stop, samples), daemon=True)
                 sampler.start()
-                _, cpu = PERF["usage"](app)
                 try:
+                    _, cpu = PERF["usage"](app)
                     if moving:
                         stats = step("side-drag")
                     else:
@@ -188,8 +188,9 @@ def run(folder, server):
                 print(f"{mode}   {mib:.1f} MiB   CPU {after-cpu:.1f} ms   GPU {activity}   {stats}", flush=True)
         step("normal")
         memory("Empty")
-        pair = step("pair")
-        memory(f'{pair.split()[1]} live')
+        if step("pair") != "pair 2":
+            raise RuntimeError("Engine measurement requires two live pages")
+        memory("2 live")
         step("scale")
         start = time.monotonic()
         result = step("input")
@@ -220,8 +221,8 @@ def run(folder, server):
             clean |= line == "clean"
         status = app.wait(timeout=max(0, end - time.monotonic()))
         clicks = counts()
-        if status or not clean or clicks["hit"] != 1 or clicks["miss"] or pair != "pair 2":
-            raise RuntimeError("The live pair, scaled click or shutdown did not complete")
+        if status or not clean or clicks["hit"] != 1 or clicks["miss"]:
+            raise RuntimeError("The scaled click or shutdown did not complete")
     finally:
         stopped.set()
         with suppress(BrokenPipeError):

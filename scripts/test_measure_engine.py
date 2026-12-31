@@ -13,9 +13,10 @@ run = runpy.run_path(str(Path(__file__).with_name("measure-engine.py")))["run"]
 
 
 class ScaledClick(unittest.TestCase):
-    def replay(self, hits, misses, shutdown=("clean",), delay=0, startup_delay=0):
+    def replay(self, hits, misses, shutdown=("clean",), delay=0, startup_delay=0,
+               pair="pair 2", gpu=None, usage=None):
         replies = ("interactive", "ready", "empty", "opaque", "draws 0", "draws 1", "side-drag",
-                   "sidebar", "canvas", "normal", "renderers []", "pair 2", "renderers []",
+                   "sidebar", "canvas", "normal", "renderers []", pair, "renderers []",
                    "scale", "input", "single", "side-drag", "panel", "split", "split-drag",
                    "closed", "renderers []") + shutdown
         app = Mock(stdin=StringIO(), stdout=StringIO("".join(f"MEASURE {r}\n" for r in replies)))
@@ -36,8 +37,8 @@ class ScaledClick(unittest.TestCase):
                 elapsed += delay
             return elapsed
 
-        with patch("time.monotonic", clock), patch.dict(run.__globals__, WINDOWS=False, gpu=Mock()), \
-                patch.dict(run.__globals__["PERF"], usage=lambda _: (0, 0)), \
+        with patch("time.monotonic", clock), patch.dict(run.__globals__, WINDOWS=False, gpu=gpu or Mock()), \
+                patch.dict(run.__globals__["PERF"], usage=usage or (lambda _: (0, 0))), \
                 patch("subprocess.Popen", return_value=app), patch("time.sleep"), \
                 patch("sys.stdout", new=StringIO()):
             run(Path("."), server)
@@ -84,3 +85,15 @@ class ScaledClick(unittest.TestCase):
                 worker.join(timeout=1)
                 self.assertFalse(worker.is_alive(), worker.name)
             error.assert_not_called()
+
+    def test_initial_usage_failure_stops_the_gpu_sampler(self):
+        sampler = Mock()
+        with self.assertRaises(OSError):
+            self.replay(1, 0, gpu=sampler, usage=Mock(side_effect=OSError("No usage")))
+        sampler.assert_called_once()
+        self.assertTrue(sampler.call_args.args[0].is_set())
+
+    def test_require_a_live_pair_before_measuring_input(self):
+        for pair in ("pair", "pair 1", "pair 20"):
+            with self.subTest(pair=pair), self.assertRaisesRegex(RuntimeError, "two live pages"):
+                self.replay(1, 0, pair=pair)
