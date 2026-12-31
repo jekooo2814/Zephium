@@ -46,6 +46,25 @@ assert.equal(await grant,"granted");
     assert.deepEqual(sent, [["show", 1, "First", ""], ["close", 1]]);
 }
 
+// The newest notification wins even when constructed during a close request.
+{
+    const {env, sent} = documentWith(true);
+    env.__zephiumNoticeResult(0, "granted");
+    new env.Notification("First");
+    await Promise.resolve();
+    env.document.addEventListener("__zephiumNotice", () => {
+        new env.Notification("Third");
+    }, {once: true});
+    const second = new env.Notification("Second");
+    let closed = 0;
+    second.onclose = () => closed++;
+    await Promise.resolve();
+    assert.deepEqual(sent, [["show", 1, "First", ""], ["close", 1], ["show", 3, "Third", ""]]);
+    assert.equal(closed, 1);
+    second.close();
+    assert.equal(sent.length, 3);
+}
+
 // Replacing the active notification is internal, even for a subclass.
 {
     const {env, sent} = documentWith(true);

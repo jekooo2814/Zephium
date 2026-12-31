@@ -51,9 +51,7 @@
                 body: {value: String(options?.body ?? "").slice(0,720).toWellFormed()}
             });
             this.data = options?.data;
-            if (current) closeNotice(current);
-            current = this;
-            next++;
+            replace(this);
             if (!queued) {
                 queued = true;
                 queueMicrotask(() => {
@@ -66,13 +64,17 @@
             }
         }
         close() {
-            closeNotice(this);
+            if (this === current) replace(undefined);
         }
     }
-    function closeNotice(object) {
-        if (object !== current) return;
-        finish(object);
-        if (next === posted) send("close", next);
+    function replace(notice) {
+        const previous = next;
+        const close = current && previous === posted;
+        if (current) finish(current);
+        // A synchronous close listener can construct another notification.
+        current = notice;
+        if (notice) next++;
+        if (close) send("close", previous);
     }
     function decide(value) {
         permission = value;
