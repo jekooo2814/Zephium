@@ -14,8 +14,8 @@ run = runpy.run_path(str(Path(__file__).with_name("measure-engine.py")))["run"]
 
 class ScaledClick(unittest.TestCase):
     def replay(self, hits, misses, shutdown=("clean",), delay=0, startup_delay=0,
-               pair="pair 2", gpu=None, usage=None):
-        replies = ("interactive", "ready", "empty", "opaque", "draws 0", "draws 1", "side-drag",
+               pair="pair 2", gpu=None, usage=None, draws=("draws 0", "draws 1")):
+        replies = ("interactive", "ready", "empty", "opaque", *draws, "side-drag",
                    "sidebar", "canvas", "normal", "renderers []", pair, "renderers []",
                    "scale", "input", "single", "side-drag", "panel", "split", "split-drag",
                    "closed", "renderers []") + shutdown
@@ -97,3 +97,10 @@ class ScaledClick(unittest.TestCase):
         for pair in ("pair", "pair 1", "pair 20"):
             with self.subTest(pair=pair), self.assertRaisesRegex(RuntimeError, "two live pages"):
                 self.replay(1, 0, pair=pair)
+
+    def test_idle_draws_require_two_unsigned_nondecreasing_counts(self):
+        self.replay(1, 0, draws=("draws 5", "draws 5"))
+        for counts in (("draws", "draws 1"), ("draws 2", "draws 1"),
+                       ("draws -1", "draws 0"), ("draws 1", "draws 2 extra")):
+            with self.subTest(counts=counts), self.assertRaisesRegex(RuntimeError, "draw"):
+                self.replay(1, 0, draws=counts)

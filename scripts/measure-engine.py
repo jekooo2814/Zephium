@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import plistlib
 import queue
+import re
 import runpy
 import statistics
 import subprocess
@@ -132,6 +133,12 @@ def run(folder, server):
             if line.split(" ", 1)[0] == (expected or name):
                 return line
 
+    def draw_count():
+        match = re.fullmatch(r"draws ([0-9]{1,20})", step("draws"))
+        if not match:
+            raise RuntimeError("Invalid draw count")
+        return int(match[1])
+
     def memory(name):
         shell = PERF["usage"](app)[0]
         if tree:
@@ -176,9 +183,11 @@ def run(folder, server):
                     if moving:
                         stats = step("side-drag")
                     else:
-                        before = int(step("draws").split()[1])
+                        before = draw_count()
                         time.sleep(3)
-                        draws = int(step("draws").split()[1]) - before
+                        draws = draw_count() - before
+                        if draws < 0:
+                            raise RuntimeError("Idle draw count decreased")
                         stats = f"idle draws {draws}"
                     mib, after = PERF["usage"](app)
                 finally:
