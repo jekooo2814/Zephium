@@ -18,8 +18,11 @@ def nanoseconds(value):
 def report(output):
     samples = {"note": [], "move": [], "tick": []}
     burst = None
+    clean = False
     for line in output.splitlines():
         match line.split():
+            case ["MEASURE", "clean"]:
+                clean = True
             case ["MEASURE", "save", kind, *values]:
                 row = tuple(map(nanoseconds, values))
                 if (kind not in samples or len(row) != 5 or min(row) < 0
@@ -30,6 +33,8 @@ def report(output):
                 burst = nanoseconds(elapsed)
             case ["MEASURE", "failed" | "unknown" | "save" | "saves", *_]:
                 raise ValueError("save measurement failed")
+    if not clean:
+        raise ValueError("save measurement missing clean shutdown")
     if burst is None or burst <= 0 or any(len(rows) != 20 for rows in samples.values()):
         raise ValueError("incomplete save measurement")
 
