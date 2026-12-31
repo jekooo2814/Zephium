@@ -47,6 +47,9 @@ for (const dir of ["auto", "ltr", "rtl"]) {
     assert.equal(directed.dir, dir);
     assert.equal(Reflect.set(directed, "dir", "other"), false);
 }
+assert.throws(() => new Notice("Action", {actions: [{action: "open", title: "Open"}]}), {name: "TypeError"});
+assert.throws(() => new Notice("Invalid", {actions: null}), {name: "TypeError"});
+assert.doesNotThrow(() => new Notice("Empty", {actions: []}));
 const blocked = new Notice("Updates", {body: "Ready", data: 42});
 let errors = 0;
 blocked.onerror = () => errors++;

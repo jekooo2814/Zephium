@@ -46,6 +46,13 @@
             const text = `${title}`;
             if (options != null && typeof options !== "object" && typeof options !== "function")
                 throw new TypeError("Notification options must be an object");
+            const actions = options?.actions;
+            if (actions !== undefined) {
+                if (actions === null || (typeof actions !== "object" && typeof actions !== "function"))
+                    throw new TypeError("Notification actions must be a sequence");
+                for (const action of actions)
+                    throw new TypeError("Actions require a persistent notification");
+            }
             const rawBody = options?.body;
             const body = rawBody === undefined ? "" : `${rawBody}`;
             const data = options?.data;
