@@ -29,6 +29,8 @@ for line in sys.stdin:
         if line.strip() == "pan" and sys.argv[3] == "panel":
             print("MEASURE panel 12", flush=True)
         sample = "steps 34 drawn 32 on-time 30 late 2 missed 1 draw 3 5 8"
+        if sys.argv[3].startswith("times "):
+            sample = sample.split(" draw ")[0] + " draw " + sys.argv[3][6:]
         if sys.argv[3] == line.strip():
             sample = "" if line.strip() == "pan" else sample[:-2]
         print("MEASURE", line.strip(), sample, flush=True)
@@ -87,3 +89,9 @@ for line in sys.stdin:
         for marker in ("failed", "unknown", "slow page"):
             with self.subTest(marker=marker), self.assertRaisesRegex(RuntimeError, marker):
                 self.exercise(0, marker=marker)
+
+    def test_draw_percentiles_are_ordered(self):
+        self.exercise(0, marker="times 5 5 5")
+        for times in ("7 5 8", "3 9 8"):
+            with self.subTest(times=times), self.assertRaisesRegex(RuntimeError, "pan"):
+                self.exercise(0, marker="times " + times)

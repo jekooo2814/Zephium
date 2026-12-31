@@ -52,10 +52,11 @@ with page_server() as srv, temporary_profile("zephium-frames-") as folder, (fold
                 for n in range(3):
                     for how in ("pan", "zoom"):
                         sample = ask(how)
-                        if not re.fullmatch(
+                        match = re.fullmatch(
                             rf"MEASURE {how} steps [0-9]+ drawn [0-9]+ on-time [0-9]+ "
-                            r"late [0-9]+ missed [0-9]+ draw [0-9]+ [0-9]+ [0-9]+", sample
-                        ):
+                            r"late [0-9]+ missed [0-9]+ draw ([0-9]{1,20}) ([0-9]{1,20}) ([0-9]{1,20})", sample
+                        )
+                        if not match or not int(match[1]) <= int(match[2]) <= int(match[3]):
                             raise RuntimeError(f"Invalid {how} frame measurement")
                         print(f"{scene} {n+1}", sample)
             app.stdin.write(b"quit\n"); app.stdin.flush()
