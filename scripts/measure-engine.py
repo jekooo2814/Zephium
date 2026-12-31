@@ -90,11 +90,22 @@ def run(folder, server):
                            stderr=subprocess.DEVNULL, text=True, errors="replace")
     tree = None
 
+    stopped = threading.Event()
+
+    def publish(event):
+        # A failed measurement stops consuming the bounded queue.
+        while not stopped.is_set():
+            try:
+                events.put(event, timeout=0.1)
+                return
+            except queue.Full:
+                continue
+
     def listen():
         for line in app.stdout:
             if line.startswith("MEASURE "):
-                events.put(line[8:].strip())
-        events.put(None)
+                publish(line[8:].strip())
+        publish(None)
 
     def failed(line):
         return line in ("exit", "failed", "unknown") or line.startswith("slow")
@@ -142,8 +153,9 @@ def run(folder, server):
         with server.lock:
             return server.count.copy()
 
+    reader = threading.Thread(target=listen, daemon=True)
     try:
-        threading.Thread(target=listen, daemon=True).start()
+        reader.start()
         if WINDOWS:
             tree = runpy.run_path(str(HERE / "measure-memory.py"))["Tree"](app)
         step("", "ready")
@@ -210,6 +222,7 @@ def run(folder, server):
         if status or not clean or clicks["hit"] != 1 or clicks["miss"] or pair != "pair 2":
             raise RuntimeError("The live pair, scaled click or shutdown did not complete")
     finally:
+        stopped.set()
         if app.poll() is None:
             app.stdin.close()
             try:
@@ -219,6 +232,8 @@ def run(folder, server):
                 app.wait()
         if tree:
             tree.close()
+        if reader.ident is not None:
+            reader.join(timeout=1)
         app.stdout.close()
 
 

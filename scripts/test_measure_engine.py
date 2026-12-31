@@ -62,3 +62,20 @@ class ScaledClick(unittest.TestCase):
     def test_queued_events_cannot_extend_the_startup_deadline(self):
         with self.assertRaisesRegex(RuntimeError, "No response during startup"):
             self.replay(1, 0, startup_delay=12)
+
+    def test_failure_with_full_queue_releases_output_reader(self):
+        started = []
+        thread = threading.Thread
+
+        def track(*args, **kwargs):
+            worker = thread(*args, **kwargs)
+            started.append(worker)
+            return worker
+
+        with patch("threading.Thread", track), patch("threading.excepthook") as error:
+            with self.assertRaisesRegex(RuntimeError, "shutdown"):
+                self.replay(1, 0, ("failed",) + ("draws 0",) * 200)
+            for worker in started:
+                worker.join(timeout=1)
+                self.assertFalse(worker.is_alive(), worker.name)
+            error.assert_not_called()
