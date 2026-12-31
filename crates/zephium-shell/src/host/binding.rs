@@ -6,7 +6,7 @@ use zephium_host::contract::{
 
 type Resume = Box<dyn FnOnce(&mut Shell, Option<Done>, &mut Window, &mut Context<Shell>)>;
 pub(crate) struct Waiting {
-    asked: Asked,
+    pub(super) asked: Asked,
     resume: Option<Resume>,
     quiet: bool,
 }
@@ -59,20 +59,26 @@ fn apply<T: 'static>(model: &Entity<Arc<T>>, value: &Arc<T>, cx: &mut Context<Sh
 }
 
 impl Shell {
+    /// Tells `news` of what this window redraws for, and of what its runs
+    /// take in, their streamed words too.
+    pub fn over_hear(
+        shell: &Entity<Self>,
+        news: impl Fn(&mut gpui::App) + 'static,
+        cx: &mut gpui::App,
+    ) -> gpui::Subscription {
+        let news = std::rc::Rc::new(news);
+        let runs = shell.read(cx).models.runs.clone();
+        let also = news.clone();
+        gpui::Subscription::join(
+            gpui::App::observe(cx, shell, move |_, cx| news(cx)),
+            gpui::App::observe(cx, &runs, move |_, cx| also(cx)),
+        )
+    }
+
     pub(super) fn shortcut(&self, id: &str) -> gpui::SharedString {
         self.keys_of(id).unwrap_or_default()
     }
 
-    pub fn external(&mut self, target: zephium_host::launch::Target, _cx: &mut Context<Self>) {
-        self.then(Ask::External(target), |this, done, w, cx| {
-            if let Some(id) = done.and_then(|d| d.card) {
-                this.touch(id);
-                this.open_card(id, w, cx);
-            } else {
-                this.notice("Couldn’t open this item. Try again.", cx)
-            }
-        });
-    }
     /// The profile this window belongs to, once there is more than one.
     pub(crate) fn profile_name(&self) -> Option<String> {
         let profiles = &self.store.state.profiles.value.profiles;
@@ -193,16 +199,28 @@ impl Shell {
         let answer = match answer {
             ask::Answer::Proceed if matches!(question, ask::Question::Stuck) => To::EndProcess,
             ask::Answer::Deny if matches!(question, ask::Question::Keep { .. }) => To::Never,
-            ask::Answer::Always => {
-                let Some(asked) = self.pages.borrow_mut().always(&self.store.link, ticket) else {
+            ask::Answer::Always | ask::Answer::Never => {
+                let allow = matches!(answer, ask::Answer::Always);
+                let Some(asked) =
+                    self.pages
+                        .borrow_mut()
+                        .remember_permission(&self.store.link, ticket, allow)
+                else {
                     return Some(false);
                 };
                 self.track(
                     asked,
                     false,
-                    Some(Box::new(|s, done, _, cx| {
+                    Some(Box::new(move |s, done, _, cx| {
                         if done.is_none() {
-                            s.notice("Allowed this time. Couldn’t save the permission.", cx)
+                            s.notice(
+                                if allow {
+                                    "Allowed this time. Couldn’t save the permission."
+                                } else {
+                                    "Blocked this time. Couldn’t save the decision."
+                                },
+                                cx,
+                            )
                         }
                     })),
                 );
@@ -231,6 +249,9 @@ impl Shell {
     }
 
     pub(crate) fn page_moved(&mut self, id: CardId, window: &mut Window, cx: &mut Context<Self>) {
+        if self.store.link.sealed() {
+            return;
+        }
         if self.place.card() == Some(id) && !self.pages.borrow().exists(id) {
             self.go_back(window, cx);
         }
@@ -262,7 +283,8 @@ impl Shell {
     pub fn save_camera(&self, cx: &gpui::App) {
         let product = &self.store;
         let canvas = self.canvas.read(cx);
-        let camera = canvas.home().unwrap_or_else(|| canvas.camera());
+        // On its way somewhere, that is where they are to find it again.
+        let camera = canvas.heading();
         let value = m::Camera {
             x: camera.center.x.round() as i32,
             y: camera.center.y.round() as i32,
@@ -304,6 +326,7 @@ impl Shell {
                 }
             }
         }));
+        self.take_orders(window, cx);
         let startup = if self.store.launching && !self.store.link.private {
             self.store.state.settings.value.value(Preference::Startup)
         } else {
@@ -362,8 +385,23 @@ impl Shell {
     ) {
         self.track(self.store.link.ask(ask), false, Some(Box::new(resume)));
     }
+    pub(super) fn then_page(
+        &self,
+        ask: Ask,
+        foreground: bool,
+        resume: impl FnOnce(&mut Self, Option<Done>, &mut Window, &mut Context<Self>) + 'static,
+    ) {
+        if self.store.link.sealed() {
+            return;
+        }
+        let asked = self.store.link.ask(ask).open_in_front(foreground);
+        self.track(asked, false, Some(Box::new(resume)));
+    }
     pub(super) fn track(&self, asked: Asked, quiet: bool, resume: Option<Resume>) -> Ticket {
         let ticket = asked.ticket;
+        if !quiet {
+            self.connected.agent.latest.set(Some(ticket));
+        }
         self.waiting_edits.borrow_mut().push(Waiting {
             asked,
             resume,
@@ -375,7 +413,7 @@ impl Shell {
         if let Some(preview) = self.store.previews.get(&w) {
             return preview.as_deref();
         }
-        if self.store.requested.get().is_none() {
+        if !self.store.link.sealed() && self.store.requested.get().is_none() {
             self.store.requested.set(Some(w));
             let revision = self.store.state.revision;
             let asked = self.store.link.ask(Ask::Peek(w));
@@ -415,7 +453,77 @@ impl Shell {
         self.take_answers(window, cx);
     }
 
+    /// Stop the producers before yielding to the writer. In particular a
+    /// queued Arrived, a late engine reply or a receipt callback cannot open a
+    /// second page after the last window record has been taken.
+    pub fn seal_pages(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> impl Future<
+        Output = std::result::Result<Option<(zephium_core::product::Scope, CardId)>, m::Error>,
+    > + use<> {
+        self.cancel_voice(cx);
+        let waiting = self.finish_tasks(cx);
+        let starting = self.starting_task();
+        self.updates.take();
+        self.orders.take();
+        self._subs.clear();
+        self.details_at_rest.take();
+        self.captures.clear();
+        self.decoding.clear();
+        self.reads.clear();
+        let pending = std::mem::take(self.waiting_edits.get_mut());
+        // Include transitions that never reached Arrived. Even an arrived
+        // page can differ from the last queued change if it was selected
+        // again before a previous selection reached the projection.
+        let mut front = self.store.state.canvas.front();
+        for (id, open) in pending.iter().filter_map(|w| w.asked.open_change()) {
+            if open {
+                front = Some(id);
+            } else if front == Some(id) {
+                front = None;
+            }
+        }
+        let transition = match self.place {
+            Place::Open(id) | Place::Opening(id) if front != Some(id) => Some((id, true)),
+            Place::Closing(id) => Some((id, false)),
+            _ => None,
+        }
+        .map(|(id, open)| self.store.link.ask(Ask::Edit(Intent::SetOpen(id, open))));
+        // Closing the last card defers its removal until the return trip
+        // ends. The animation will no longer deliver that request.
+        let removal = self
+            .remove_after
+            .take()
+            .filter(|id| self.place == Place::Closing(*id))
+            .map(|id| self.store.link.ask(Ask::Remove(vec![id])));
+        let valid = waiting.is_some();
+        let tasks = zephium_host::contract::FinalTasks {
+            waiting: waiting.unwrap_or_default(),
+            starting,
+        };
+        let saving = self.store.link.finish_open(
+            pending
+                .into_iter()
+                .map(|w| w.asked)
+                .chain(transition)
+                .chain(removal)
+                .collect(),
+            tasks,
+        );
+        async move {
+            let selection = saving.await?;
+            if !valid {
+                return Err(m::Error::Unavailable);
+            }
+            Ok(selection)
+        }
+    }
+
     pub fn take_answers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.store.link.sealed() {
+            return;
+        }
         let old = self.store.state.clone();
         let mut ready = Vec::new();
         let frame = self.store.link.advance_with(|| {
@@ -468,6 +576,9 @@ impl Shell {
             if before.value(Preference::Tools) != now.value(Preference::Tools) {
                 self.read_pins(&now.value(Preference::Tools), cx);
             }
+            if before.value(Preference::Width) != now.value(Preference::Width) {
+                self.read_width(&now.value(Preference::Width), cx);
+            }
             if before.value(Preference::Sidebar) != now.value(Preference::Sidebar) {
                 self.follow_kept(cx);
             }
@@ -483,6 +594,7 @@ impl Shell {
         }
         if apply(&self.models.pages, &frame.pages, cx) {
             self.pages.borrow_mut().drawn = frame.pages.clone();
+            self.prune_stops();
             self.captures
                 .retain(|id, _| frame.pages.cards.contains_key(id));
             self.decoding
@@ -490,6 +602,7 @@ impl Shell {
             self.follow_history(&old);
             let mut board = self.board.borrow_mut();
             board.loading.clear();
+            board.devices.clear();
             board.crashed.clear();
             for (&id, page) in &frame.pages.cards {
                 if old
@@ -500,6 +613,11 @@ impl Shell {
                 {
                     board.media.forget(id, cx);
                     board.reveals.remove(&id);
+                }
+                if page.capture.is_capturing() {
+                    board
+                        .devices
+                        .insert(id, super::capture::signs(page.capture));
                 }
                 if page.loading {
                     board.loading.insert(id);
@@ -530,6 +648,7 @@ impl Shell {
         }
         if canvas || rollback {
             self.canvas_changed(&old.canvas, window, cx);
+            self.comes_to_stand(cx);
         }
         let runs = apply(&self.models.runs, &frame.runs, cx);
         if places
@@ -544,9 +663,13 @@ impl Shell {
         } else if runs {
             self.project_runs(window, cx);
         }
-        if places || pending || attention || self.sound_changed() {
+        // The launcher, the bell and the side read any run, also one this
+        // window does not show. Streamed words redraw only the run in view.
+        let told = runs && frame.runs.differs_besides_words(&old.runs);
+        if self.sound_changed() || places || pending || attention || told {
             cx.notify()
         }
+        self.hear(&old, window, cx);
         for (ticket, outcome, quiet, resume) in ready {
             self.run_settled(ticket, &outcome, window, cx);
             let done = match outcome {
@@ -581,6 +704,7 @@ impl Shell {
                 if switched
                     || !state.bindings.pages.contains(id)
                     || old.bindings.anonymous.contains(id) != state.bindings.anonymous.contains(id)
+                    || old.documents.get(id) != state.documents.get(id)
                 {
                     if !switched {
                         self.board.borrow_mut().media.forget(*id, cx);
@@ -593,6 +717,7 @@ impl Shell {
         }
         if !Arc::ptr_eq(&old.bindings, &state.bindings)
             || !Arc::ptr_eq(&old.positions, &state.positions)
+            || !Arc::ptr_eq(&old.documents, &state.documents)
         {
             self.pages
                 .borrow_mut()
@@ -641,10 +766,13 @@ impl Shell {
             }
         }
         if let Some(id) = reveal
-            && let Some(card) = self.card(id)
+            && let Some(card) = self.card(id).cloned()
+            && !self.opened_at_work(&card, cx)
         {
-            let (rect, of_run) = (card.bounds.rect(), self.is_run_card(card));
-            if of_run {
+            let (rect, of_run) = (card.bounds.rect(), self.is_run_card(&card));
+            if self.read_for_answer(&card) {
+                // It is read where the question stands, and the view stays.
+            } else if of_run {
                 self.follow_card(rect, cx);
             } else {
                 let to = camera::fit(rect.expand(Point::new(24., 24.)), self.area(), 0.3, 1.);
@@ -670,6 +798,7 @@ impl Shell {
         } else if self.place == Place::Canvas {
             self.come_in(cx);
         }
+        self.settles(window, cx);
     }
     pub(super) fn result_saved(
         &mut self,
@@ -739,19 +868,19 @@ fn plain(question: crate::pages::Question) -> (String, ask::Question) {
         PagePermissionKind as Kind, PagePermissionRequestKind as Asked,
     };
     let site = |origin: &zephium_core::permissions::PageOrigin| host(origin.as_ref());
+    let access = |kind| {
+        ask::Question::Access(match kind {
+            Asked::CameraAndMicrophone => ask::Access::CameraAndMicrophone,
+            Asked::Single(Kind::Camera) => ask::Access::Camera,
+            Asked::Single(Kind::Microphone) => ask::Access::Microphone,
+            Asked::Single(Kind::Geolocation) => ask::Access::Location,
+            Asked::Single(Kind::Notifications) => ask::Access::Notifications,
+            Asked::Single(Kind::ClipboardRead) => ask::Access::Clipboard,
+        })
+    };
     match question {
         From::Permission(r) if r.blocked_by_system => (site(&r.origin), ask::Question::LocationOff),
-        From::Permission(r) => (
-            site(&r.origin),
-            ask::Question::Access(match r.kind {
-                Asked::CameraAndMicrophone => ask::Access::CameraAndMicrophone,
-                Asked::Single(Kind::Camera) => ask::Access::Camera,
-                Asked::Single(Kind::Microphone) => ask::Access::Microphone,
-                Asked::Single(Kind::Geolocation) => ask::Access::Location,
-                Asked::Single(Kind::Notifications) => ask::Access::Notifications,
-                Asked::Single(Kind::ClipboardRead) => ask::Access::Clipboard,
-            }),
-        ),
+        From::Permission(r) => (site(&r.origin), access(r.kind)),
         From::Download(r) => (
             site(&r.site),
             ask::Question::Download {
@@ -777,6 +906,8 @@ fn plain(question: crate::pages::Question) -> (String, ask::Question) {
                 can_continue,
             },
         ),
+        #[cfg(windows)]
+        From::Panel(Panel::Device { origin, kind, .. }) => (site(&origin), access(kind)),
         #[cfg(windows)]
         From::Panel(Panel::Location { origin }) => {
             (site(&origin), ask::Question::Access(ask::Access::Location))
@@ -832,4 +963,21 @@ fn host(origin: &str) -> String {
         .split_once("://")
         .map_or(origin, |(_, host)| host)
         .to_owned()
+}
+
+#[cfg(windows)]
+#[test]
+fn a_paired_frame_request_names_the_requesting_site_and_both_devices() {
+    use zephium_core::permissions::{PageOrigin, PagePermissionRequestKind};
+    let panel = crate::pages::Panel::Device {
+        origin: PageOrigin::parse_exact("http://127.0.0.1:8000").unwrap(),
+        kind: PagePermissionRequestKind::CameraAndMicrophone,
+        require_prompt: false,
+    };
+    let (site, question) = plain(crate::pages::Question::Panel(panel));
+    assert_eq!(site, "127.0.0.1:8000");
+    assert_eq!(
+        question,
+        ask::Question::Access(ask::Access::CameraAndMicrophone)
+    );
 }

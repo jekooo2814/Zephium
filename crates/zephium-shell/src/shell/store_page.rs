@@ -285,9 +285,13 @@ impl Shell {
         cx.notify();
     }
 
-    pub(super) fn store_key(&mut self, key: &str, cx: &mut Context<Self>) -> bool {
+    pub(super) fn store_asks(&self) -> bool {
         let asks = |p: &Pressed| matches!(p.step, Step::Asking | Step::Removing(_));
-        if !self.services.store.pressed.as_ref().is_some_and(asks) {
+        self.services.store.pressed.as_ref().is_some_and(asks)
+    }
+
+    pub(super) fn store_key(&mut self, key: &str, cx: &mut Context<Self>) -> bool {
+        if !self.store_asks() {
             return false;
         }
         match key {
@@ -326,7 +330,7 @@ impl Shell {
         // Leaving the page is an answer, and so is one given elsewhere.
         let here = match card {
             Some(card) => self.on_listing(card, &id),
-            None => self.places.open == Some(super::places::Panel::Extensions),
+            None => self.in_sight(super::places::Panel::Extensions),
         };
         let Some(asks) = asks.filter(|_| here) else {
             self.store_answer(false, cx);

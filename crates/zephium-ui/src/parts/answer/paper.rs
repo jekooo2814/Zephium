@@ -91,7 +91,7 @@ impl RenderOnce for Listing {
                                     .flex_none()
                                     .items_center()
                                     .h(s.of(text::reading().line))
-                                    .child(site_mark(item.icon, &item.site, 16., &look, s)),
+                                    .child(site_mark(item.icon, 16., &look, s)),
                             )
                             .child(
                                 div()
@@ -146,11 +146,8 @@ pub enum Mark {
 /// Points, steps in their order, or things to do.
 #[derive(IntoElement)]
 pub struct Lines {
-    pub id: u16,
-    pub items: Vec<Vec<Run>>,
+    pub items: Vec<gpui::AnyElement>,
     pub mark: Mark,
-    pub trace: Trace,
-    pub open: Hears<SharedString>,
     pub scale: Scale,
 }
 
@@ -166,7 +163,7 @@ impl RenderOnce for Lines {
         };
         let ring = size::icon_m();
         div().flex().flex_col().gap(s.of(space::s8())).children(
-            self.items.into_iter().enumerate().map(|(i, runs)| {
+            self.items.into_iter().enumerate().map(|(i, said)| {
                 let mark = div()
                     .flex()
                     .flex_none()
@@ -208,16 +205,7 @@ impl RenderOnce for Lines {
                     .flex()
                     .items_start()
                     .child(mark)
-                    .child(div().flex_1().min_w_0().child(Prose {
-                        id: format!("line-{}-{i}", self.id).into(),
-                        runs,
-                        step,
-                        ink: look.ink.primary,
-                        lines: None,
-                        trace: self.trace.clone(),
-                        open: self.open.clone(),
-                        scale: s,
-                    }))
+                    .child(div().flex_1().min_w_0().child(said))
             }),
         )
     }
@@ -229,6 +217,8 @@ pub struct Snippet {
     pub id: u16,
     pub language: SharedString,
     pub words: SharedString,
+    /// Long lines go on below, where there is no room to move it across.
+    pub wraps: bool,
     pub scale: Scale,
 }
 
@@ -238,6 +228,9 @@ impl RenderOnce for Snippet {
         let s = self.scale;
         let step = s.step(text::body());
         let code = self.words.clone();
+        // Plain words are no code: they say no language and run on below.
+        let plain = matches!(&*self.language, "" | "text" | "txt" | "plain" | "plaintext");
+        let wraps = self.wraps || plain;
         let copy: Handler = std::rc::Rc::new(move |_, cx| {
             cx.write_to_clipboard(gpui::ClipboardItem::new_string(code.to_string()));
         });
@@ -245,15 +238,20 @@ impl RenderOnce for Snippet {
             .rounded(s.of(radius::row()))
             .bg(look.fill.quiet)
             .overflow_hidden()
+            .relative()
             .child(
                 div()
                     .flex()
                     .items_center()
                     .justify_between()
+                    .when(plain, |el| el.absolute().top_0().right_0())
                     .pl(s.of(space::s16()))
                     .pr(s.of(space::s6()))
                     .pt(s.of(space::s6()))
-                    .child(words(self.language, text::small(), 1, look.ink.tertiary, s))
+                    .when(!plain, |el| {
+                        let said = self.language;
+                        el.child(words(said, text::small(), 1, look.ink.tertiary, s))
+                    })
                     .child(super::Act::new("Copy", copy).sign(Sign::Copy).bare().draw(
                         ("copy", self.id as usize),
                         &look,
@@ -263,16 +261,20 @@ impl RenderOnce for Snippet {
             .child(
                 div()
                     .id(("code", self.id as usize))
-                    .overflow_x_scroll()
+                    .when(!wraps, |el| el.overflow_x_scroll())
                     .px(s.of(space::s16()))
                     .pb(s.of(space::s12()))
+                    .when(plain, |el| {
+                        el.pt(s.of(space::s12()))
+                            .pr(s.of(space::s32() + space::s6()))
+                    })
                     .font_family(mono())
                     .text_size(step.size)
                     .line_height(step.line)
                     .text_color(look.ink.primary)
                     .children(self.words.lines().map(|line| {
                         div()
-                            .whitespace_nowrap()
+                            .when(!wraps, |el| el.whitespace_nowrap())
                             .min_h(step.line)
                             .child(line.to_owned())
                     })),

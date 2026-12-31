@@ -214,13 +214,13 @@ impl AnswerLayer {
         let state = self.question.as_ref().and_then(|q| self.state(q, on.sight));
         let line = match (window, self.followed.clone(), &doc.next, state) {
             (_, Some(words), ..) => {
-                let words = self.went_on(words, on, cx);
-                let high = self.own_high(on, on.width, false, cx);
+                let words = self.went_on(words, false, on, cx);
+                let high = self.own_high(on, on.width, (false, false), cx);
                 return self.glide(foot::own_key(), on.width, high, words, on.sight);
             }
             (None, ..) => return div().into_any_element(),
             (_, _, _, Some(state)) => div().flex_1().child(state),
-            (_, _, Some(step), None) => self.doing(step.clone(), on),
+            (_, _, Some(_), None) => return div().into_any_element(),
             (Some(window), ..) => {
                 let (field, acts) = self.asking(doc, on.sight, window, cx);
                 let card = doc.card;

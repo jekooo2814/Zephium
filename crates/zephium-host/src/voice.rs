@@ -101,6 +101,7 @@ impl Input {
 }
 
 pub fn listen(voice: Arc<dyn Conversation>, control: Arc<Control>) -> Result<Input, Fault> {
+    crate::diagnostics::hear_voice();
     static BUSY: AtomicBool = AtomicBool::new(false);
     if BUSY.swap(true, Ordering::AcqRel) {
         #[cfg(windows)]
@@ -156,4 +157,69 @@ pub fn speak(
 pub fn pressed(key: u32) -> bool {
     // SAFETY: this reads the current state of a single virtual key.
     unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(key as i32) < 0 }
+}
+
+#[derive(serde::Serialize)]
+pub struct Card {
+    #[serde(rename = "ref")]
+    pub reference: usize,
+    pub name: String,
+    pub site: Option<String>,
+    pub front: bool,
+    pub pointed: bool,
+    pub selected: bool,
+}
+
+/// A page a search found, as it is numbered on the canvas.
+#[derive(serde::Serialize)]
+pub struct Found {
+    pub number: usize,
+    pub name: String,
+    pub site: String,
+}
+
+#[derive(serde::Serialize)]
+pub struct Agent {
+    pub name: Option<String>,
+    /// What it was asked for, in the person's words.
+    pub work: String,
+    pub state: zephium_core::product::TaskState,
+    pub waiting: bool,
+}
+
+/// How much of the screen is told in bytes, results and cards together.
+const TOLD: usize = 2500;
+const TOLD_RESULTS: usize = 1100;
+
+fn fits<T: serde::Serialize>(
+    rows: impl Iterator<Item = T>,
+    size: &mut usize,
+    most: usize,
+) -> Vec<T> {
+    rows.take_while(|row| {
+        *size += serde_json::to_string(row).map_or(most, |row| row.len() + 1);
+        *size <= most
+    })
+    .collect()
+}
+
+/// Cards arrive in priority order, with stable references in spatial order.
+pub fn describe(
+    workspace: String,
+    local_time: String,
+    cards: impl Iterator<Item = Card>,
+    results: impl Iterator<Item = Found>,
+    agents: Vec<Agent>,
+    question: bool,
+) -> String {
+    let mut size = 0;
+    let results = fits(results, &mut size, TOLD_RESULTS);
+    size = size.min(TOLD_RESULTS);
+    let mut visible = fits(cards, &mut size, TOLD);
+    visible.sort_by_key(|card| card.reference);
+    serde_json::json!({
+        "workspace": workspace, "local_time": local_time,
+        "cards_left_to_right": visible, "results": results, "agents": agents, "question": question
+    })
+    .to_string()
 }

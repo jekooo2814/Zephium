@@ -100,12 +100,20 @@ fn shown(text: &str, name: &str, find: Option<&str>, from: Option<u32>) -> Told<
     })
 }
 
-fn written(found: &workspace::Found) -> String {
+/// A page's words as one text.
+pub fn written(found: &workspace::Found) -> String {
     let mut text = String::new();
     if let Some(day) = &found.dated {
         text.push_str(&format!("Dated {day}\n"));
     }
-    for p in &found.passages {
+    text.push_str(&written_out(found.passages.iter().cloned()));
+    text
+}
+
+/// The words of a page one under the other, as far as they are fit to be read.
+pub fn written_out(passages: impl Iterator<Item = workspace::Passage>) -> String {
+    let mut text = String::new();
+    for p in passages {
         if !safe(&p.text, 65_536) {
             continue;
         }
@@ -409,7 +417,7 @@ impl WorkspaceControl {
                     card.id,
                     Effect::Enter,
                     format!("https://{site}/"),
-                    site.clone(),
+                    (site.clone(), None),
                 )
                 .await?;
             if !yes {
@@ -509,7 +517,7 @@ impl WorkspaceControl {
                         authority::Decision::Allowed => false,
                         authority::Decision::NeedsYou(effect) => {
                             let target = action.target.clone();
-                            let preview = line(&action.preview, 512);
+                            let preview = (line(&action.preview, 512), action.cost.clone());
                             if !self
                                 .ask(
                                     at.execution.name(),
@@ -526,21 +534,33 @@ impl WorkspaceControl {
                             true
                         }
                     };
-                    at.still(Right::Change)?;
-                    let (scope, id) = (at.scope, card.id);
-                    let (now, latest) = at
-                        .step(Right::Change, move |w| shown_at(w, scope, id))
-                        .await?;
-                    if now.changed != changed || latest != url {
-                        return Err(Refusal::Conflict);
-                    }
-                    kept_private(web.as_ref(), &latest)?;
-                    visit.forget_text(card.id);
-                    let done = web.press(key, card.id, changed, action, approved).await;
-                    if matches!(done, Ok(()) | Err(workspace::Error::Unknown)) {
-                        web.tell(key.run, Event::Step(Activity::Used(card.id, effect)));
-                    }
-                    match done {
+                    // Held until this says how it went, also when the program
+                    // goes away before it could be done.
+                    let mut held = Held(web.as_ref(), key.run, Activity::Refused);
+                    let pressing = async {
+                        at.still(Right::Change)?;
+                        let (scope, id) = (at.scope, card.id);
+                        let (now, latest) = at
+                            .step(Right::Change, move |w| shown_at(w, scope, id))
+                            .await?;
+                        if now.changed != changed || latest != url {
+                            return Err(Refusal::Conflict);
+                        }
+                        kept_private(web.as_ref(), &latest)?;
+                        visit.forget_text(card.id);
+                        held.2 = Activity::Uncertain;
+                        let done = web.press(key, card.id, changed, action, approved).await;
+                        held.2 = match done {
+                            Ok(()) | Err(workspace::Error::Unknown) => {
+                                Activity::Used(card.id, effect)
+                            }
+                            Err(_) => Activity::Refused,
+                        };
+                        Ok(done)
+                    };
+                    let done = pressing.await;
+                    drop(held);
+                    match done? {
                         Ok(()) => Some("Pressed. The page now:"),
                         // It was pressed; what came of it cannot be told.
                         Err(workspace::Error::Unknown) => Some(
@@ -590,6 +610,14 @@ impl WorkspaceControl {
         };
         let result = visit.unless_stopped(work).await;
         self.last_words(&at, &visit, result)
+    }
+}
+
+/// The page something is pressed on, and what became of that.
+struct Held<'a>(&'a dyn Web, ResourceId, Activity);
+impl Drop for Held<'_> {
+    fn drop(&mut self) {
+        self.0.tell(self.1, Event::Step(self.2));
     }
 }
 

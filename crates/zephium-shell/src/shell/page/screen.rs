@@ -77,7 +77,6 @@ impl Shell {
             || self.front.tools.reading.is_some()
             || self.menu.is_some()
             || self.switcher.is_some()
-            || self.downloads_place.is_open()
             || self.places.open.is_some()
             || self.starting()
             || !self.outside.is_empty()
@@ -197,6 +196,10 @@ impl Shell {
     }
 
     /// Takes the screen back from the page that has it. True when one had.
+    pub(in crate::shell) fn has_screen(&self) -> bool {
+        matches!(self.screen, Screen::Had(_))
+    }
+
     pub(in crate::shell) fn leave_screen(&mut self, cx: &mut Context<Self>) -> bool {
         let Screen::Had(had) = &mut self.screen else {
             return false;
@@ -254,6 +257,7 @@ impl Shell {
                                 f32::from(zephium_ui::tokens::radius::well())
                             },
                             foot: !fullscreen,
+                            opened: true,
                             scale: 1.,
                             laid: None,
                             order: 1,
@@ -328,6 +332,16 @@ impl Shell {
                 .child(buttons)
                 .into_any_element()
         });
+        let notice = if self.board.borrow().interruptions.contains_key(&id) {
+            let size = window.viewport_size();
+            self.render_notices(size.width.into(), size.height.into(), cx)
+                .map(|(el, bounds)| {
+                    covers.push(bounds);
+                    el
+                })
+        } else {
+            None
+        };
         let page = self.page_surfaces(
             vec![(
                 id,
@@ -353,6 +367,7 @@ impl Shell {
         parts.extend(says);
         parts.extend(voice);
         parts.extend(media);
+        parts.extend(notice);
         parts.push(end.absolute().inset_0().into_any_element());
         parts
     }

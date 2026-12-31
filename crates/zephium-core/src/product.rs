@@ -100,6 +100,8 @@ impl Default for Camera {
 pub struct Workspace {
     /// Host of the first kept page, without path, credentials or query.
     pub site: Option<String>,
+    /// What its first kept pages are called.
+    pub pages: Vec<std::sync::Arc<str>>,
     /// Display only, derived from content while the workspace is unnamed.
     pub hint: Option<std::sync::Arc<str>>,
     pub id: WorkspaceId,
@@ -124,6 +126,22 @@ impl Bounds {
     pub fn valid(self) -> bool {
         valid_work_coordinates(self.x, self.y) && self.width > 0 && self.height > 0
     }
+}
+
+/// How large a note lies on the canvas: as high as its words are, so that they
+/// can be read where they lie.
+pub fn note_size(words: &str) -> (u16, u16) {
+    const ACROSS: usize = 31;
+    const MOST: usize = 18;
+    let rows = words.trim_end().lines().take(MOST).map(|line| {
+        let long = line.chars().take(ACROSS * MOST).count();
+        long.div_ceil(ACROSS).max(1)
+    });
+    let height = match rows.sum::<usize>().min(MOST) as u16 {
+        0 | 1 => 56,
+        rows => 40 + rows * 22,
+    };
+    (280, height)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -210,8 +228,21 @@ pub struct Group {
     pub name: String,
 }
 
+/// Private to the local profile. Never serialize this into an address or history entry.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalPdf {
+    pub path: std::path::PathBuf,
+    pub bookmark: Option<String>,
+}
+impl std::fmt::Debug for LocalPdf {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("LocalPdf")
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PageMetadata {
+    pub document: Option<LocalPdf>,
     pub url: String,
     pub position: PagePosition,
     pub anonymous: bool,
@@ -604,6 +635,13 @@ pub enum Intent {
         title: String,
         cards: Vec<CardId>,
     },
+    /// A question of the chat, answered there. No list of work holds it.
+    StartTalk {
+        title: String,
+        cards: Vec<CardId>,
+    },
+    /// What was answered in the chat stands on the canvas from now on.
+    PlaceTalk(ResourceId),
     SetRun {
         run: ResourceId,
         state: TaskState,
@@ -658,8 +696,11 @@ pub enum Query {
     TaskPin(ResourceId),
     Calendar(Date),
     TaskProjects,
+    TaskCounts,
     ClosedPages,
     Outline,
+    /// The runs of a workspace that are answered in the chat.
+    Talks,
     WindowTasks,
     Visits,
     Snapshot,
@@ -672,7 +713,9 @@ pub enum Query {
     Piece(ResourceId),
     Page(ItemId),
     Search(SearchId),
-    Tasks { after: Option<ResourceId> },
+    Tasks {
+        after: Option<ResourceId>,
+    },
     Task(ResourceId),
     NeedsMe,
     Workflows,
@@ -687,8 +730,10 @@ pub enum View {
     TaskPin(Option<TaskPin>),
     Calendar(Agenda),
     TaskProjects(Vec<TaskProject>),
+    TaskCounts(TaskCounts),
     ClosedPages(Vec<ClosedPage>),
     Outline(Vec<CardId>),
+    Talks(Vec<ResourceId>),
     WindowTasks(Vec<WindowTask>),
     Visits(Vec<(WorkspaceId, i64)>),
     Snapshot(Box<Snapshot>),
@@ -703,6 +748,7 @@ pub enum View {
         url: String,
         title: String,
         zoom: f64,
+        document: Option<LocalPdf>,
         scroll: i64,
     },
     Search {

@@ -159,6 +159,7 @@ jobs:
           node --test
           scripts/test-automatic-pip.mjs
           scripts/test-content-style-picker.mjs
+          scripts/test-page-spot.mjs
           crates/zephium-webext-macos/tests/compat.test.mjs
           crates/zephium-webext/src/windows/*.test.mjs
       # The boundary checks also run if an earlier script failed.
@@ -231,8 +232,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # The nightly run keeps the older system covered.
           - host: macOS
-            os: macos-15
+            os: macos-latest
           - host: Windows
             os: windows-2025
     env:

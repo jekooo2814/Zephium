@@ -309,18 +309,20 @@ impl MaterialCard {
     /// The window already erases its own frame in the base scene. Cut the
     /// same openings through the native pages without adding another element
     /// or registering a second input target. Extend the top arcs above the
-    /// canvas so that only the two bottom corners round into the page.
+    /// canvas so that only the two bottom corners round into the page. The
+    /// piece hangs from the field, so its arcs lie inside the field.
     pub fn cut_frame(
         &self,
         window: &Window,
         field: Bounds<Pixels>,
+        piece: Option<Bounds<Pixels>>,
         caption: Option<Bounds<Pixels>>,
         radius: Pixels,
     ) -> Result<()> {
         ensure!(window.window_handle() == self.window.window_handle());
         let mut stack = EMPTY;
         let mut pixels = 0;
-        for (z, bounds) in [Some(field), caption].into_iter().enumerate() {
+        for (z, bounds) in [Some(field), caption, piece].into_iter().enumerate() {
             let Some(bounds) = bounds.filter(|b| !b.is_empty()) else {
                 continue;
             };
@@ -807,6 +809,18 @@ impl Target {
         self.restore()?;
         self.mask = None;
         Ok(())
+    }
+
+    pub(super) fn decorate(&mut self, hwnd: HWND, p: Placement, dpi: f64) {
+        if self.apply_card(current(hwnd), p, dpi).is_err() {
+            let _ = self.release_card();
+            // Let the next frame choose its opaque fallback.
+            CARDS.with_borrow_mut(|cards| {
+                if let Some(stack) = cards.get_mut(&(hwnd.0 as isize)) {
+                    *stack = EMPTY;
+                }
+            });
+        }
     }
 
     pub(super) fn apply_card(&mut self, stack: Stack, p: Placement, dpi: f64) -> Result<()> {

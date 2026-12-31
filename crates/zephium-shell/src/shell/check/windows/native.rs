@@ -25,6 +25,86 @@ impl<H: Capture> Check<'_, H> {
 }
 
 impl Walk<'_> {
+    pub(super) async fn find_keys(&mut self, page: CardId) -> Result<()> {
+        let handle = self.eyes[0].handle;
+        self.at(0).key("ctrl-f")?;
+        self.pause(1500).await;
+        ensure!(self.at(0).update(|s, w, cx| s.editing_find("", w, cx))?);
+        for ch in "Where".chars() {
+            system::find_letter(handle, self.cx, ch)?;
+            self.pause(12).await;
+        }
+        ensure!(
+            self.at(0)
+                .wait("find by letter", |s| {
+                    s.front.tools.query == "Where" && s.front.tools.matches == Some((1, Some(1)))
+                })
+                .await?
+        );
+        for key in ["enter", "shift-enter", "ctrl-g", "ctrl-shift-g"] {
+            self.at(0).key(key)?;
+            self.pause(35).await;
+            ensure!(self
+                .at(0)
+                .update(|s, w, cx| s.editing_find("Where", w, cx))?);
+        }
+        system::find_letter(handle, self.cx, 'z')?;
+        ensure!(
+            self.at(0)
+                .wait("find missing", |s| {
+                    s.front.tools.query == "Wherez" && s.front.tools.matches == Some((0, None))
+                })
+                .await?
+        );
+        let before = self.at(0).update(|s, _, _| said(&title(s, page), "born"))?;
+        let reload = self
+            .at(0)
+            .cx
+            .update(|w, _| {
+                w.debug_accessible_elements()
+                    .find_map(|(role, name, bounds)| {
+                        (role == gpui::Role::Button && name == Some("Reload"))
+                            .then(|| bounds.center())
+                    })
+            })?
+            .context("missing Reload")?;
+        self.at(0).click(reload).await?;
+        ensure!(
+            self.at(0)
+                .wait("reload with find open", |s| {
+                    let born = said(&title(s, page), "born");
+                    !born.is_empty() && born != before && s.pages.borrow().presented(page)
+                })
+                .await?
+        );
+        system::find_letter(handle, self.cx, 'x')?;
+        self.pause(100).await;
+        ensure!(self
+            .at(0)
+            .update(|s, w, cx| s.editing_find("Wherezx", w, cx))?);
+        self.at(0).press_page(page, super::two::WORDS).await?;
+        // The page reports its keyboard after the press, not with it.
+        let mut entered = false;
+        for _ in 0..40 {
+            self.pause(50).await;
+            entered = self.at(0).update(|s, w, cx| {
+                let pages = s.pages.borrow();
+                pages.has_keyboard(page, w, cx) && pages.native_keyboard(page)
+            })?;
+            if entered {
+                break;
+            }
+        }
+        ensure!(entered, "a press did not give the page the keyboard");
+        self.at(0).key("escape")?;
+        ensure!(
+            self.at(0)
+                .wait("find closed", |s| s.front.find.is_none())
+                .await?
+        );
+        Ok(())
+    }
+
     pub(super) async fn minimise_first(&mut self) -> Result<()> {
         let handle = self.eyes[0].handle;
         handle.update(self.cx, |_, w, _| w.minimize_window())?;
@@ -82,6 +162,58 @@ impl Walk<'_> {
             "private disk clean",
             self.told("disk").await?.trim() == "nothing"
         ));
+        Ok(())
+    }
+
+    pub(super) async fn ready(&mut self, stay: bool) -> Result<()> {
+        use crate::launcher;
+        use zephium_host::own_keys::LAUNCHER;
+        ensure!(self
+            .cx
+            .update(|cx| launcher::stands(LAUNCHER, cx) == launcher::Stands::Refused));
+        if !stay {
+            self.cx.update(|cx| launcher::take_away(LAUNCHER, cx));
+            let start = Instant::now();
+            while self.cx.update(|cx| launcher::saving(cx)) {
+                ensure!(start.elapsed() < Duration::from_secs(5));
+                self.pause(30).await;
+            }
+            ensure!(!self.cx.update(|cx| launcher::enabled(cx)));
+            record("launcher disabled", true);
+            return system::close(self.eyes[0].handle, self.cx);
+        }
+        let url = format!("{}window", self.url);
+        let page = self.at(0).enter(&url).await?;
+        ensure!(
+            self.at(0)
+                .wait("ready page", |s| title(s, page) == "Walking map")
+                .await?
+        );
+        let before = self.frame(0)?;
+        ensure!(self.told("resident-page").await? == "ok");
+        system::close(self.eyes[0].handle, self.cx)?;
+        self.gone(0, "last window gone").await?;
+        ensure!(self.told("resident-open").await? == "ok");
+        let next = self.arrive("resident reopened").await?;
+        let after = self.frame(next)?;
+        ensure!(record(
+            "resident placement",
+            before.iter().zip(after).all(|(a, b)| (a - b).abs() <= 2.)
+        ));
+        ensure!(
+            self.at(next)
+                .wait("resident address", |s| {
+                    s.store
+                        .state
+                        .canvas
+                        .front()
+                        .is_some_and(|id| title(s, id) == "Coastal journal")
+                })
+                .await?
+        );
+        system::close(self.eyes[next].handle, self.cx)?;
+        self.gone(next, "reopened window gone").await?;
+        ensure!(self.told("resident-quit").await? == "ok");
         Ok(())
     }
 

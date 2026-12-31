@@ -48,6 +48,7 @@ impl w::Host for Cameras {
                     effect: Effect::Irreversible,
                     target: url,
                     preview: "Compare body".into(),
+                    cost: None,
                 }]
             } else {
                 vec![]
@@ -88,6 +89,9 @@ async fn camera_replays_keep_publishing_after_a_page_action() {
             beside: false,
             workspace: false,
             workflows: vec![],
+            before: vec![],
+            aside: false,
+            after: None,
         };
         let mut run = service.start(scope, request).await.unwrap();
         let control = run.control();
@@ -129,10 +133,11 @@ async fn camera_replays_keep_publishing_after_a_page_action() {
         let canvas = product.snapshot(scope).await.unwrap().canvas.unwrap();
         if replay == Replay::LeaveAtPermission {
             assert_eq!(script.calls(), 2);
-            assert_eq!(canvas.workspace.name, "A7C II and A7 III");
+            // It gets its name from what comes of the work.
+            assert_eq!(canvas.workspace.name, "");
             continue;
         }
-        assert_eq!(canvas.workspace.name, "Compare the A7C II and A7 III");
+        assert_eq!(canvas.workspace.name, "A7C II, A7 III");
         let history = service.history(run.key()).await.unwrap();
         for step in [Activity::Declined, Activity::Paused, Activity::Continued] {
             assert_eq!(history.contains(&step), check);
@@ -174,6 +179,9 @@ async fn camera_replays_keep_publishing_after_a_page_action() {
             beside: false,
             workspace: false,
             workflows: vec![],
+            before: vec![],
+            aside: false,
+            after: None,
         };
         let mut next = service.start(scope, request).await.unwrap();
         tokio::time::timeout(Duration::from_secs(5), async {
@@ -218,13 +226,17 @@ async fn page_questions_reopen_on_the_same_card_without_repeating_the_fetch() {
         "What resolution does it have?",
         "And how much does it cost?",
     ] {
+        let beside = page.is_some();
         let request = Request {
             words: question.into(),
-            typed: false,
-            beside: page.is_some(),
+            typed: beside,
+            beside,
             selected: page.clone().into_iter().chain(previous.take()).collect(),
             workspace: false,
             workflows: vec![],
+            before: vec![],
+            aside: beside,
+            after: None,
         };
         let mut run = service.start(scope, request).await.unwrap();
         let mut streamed = false;
@@ -239,9 +251,9 @@ async fn page_questions_reopen_on_the_same_card_without_repeating_the_fetch() {
         })
         .await
         .unwrap();
-        if question == "What resolution does it have?" {
-            assert!(streamed);
-        }
+        // On the canvas half a sentence may still be words on the way to a
+        // look. Where one talks it is seen while it is said.
+        assert_eq!(streamed, beside);
         let answer = run.answer_card().unwrap().0;
         let doc = service.document(scope, answer).await.unwrap();
         let canvas = product.snapshot(scope).await.unwrap().canvas.unwrap();
@@ -281,23 +293,35 @@ async fn page_questions_reopen_on_the_same_card_without_repeating_the_fetch() {
             scope,
             Request {
                 words: "What is included?".into(),
-                typed: false,
+                typed: true,
                 beside: true,
                 selected: page.into_iter().chain(previous).collect(),
                 workspace: false,
                 workflows: vec![],
+                before: vec![],
+                aside: true,
+                after: None,
             },
         )
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while pending.status_now() == p::TaskState::Running {
-            for event in pending.advance(&lead).await.unwrap() {
-                if matches!(event, Event::Text(text) if !text.is_empty()) {
-                    pending.control().pause().unwrap();
-                }
-            }
+    // It is stopped in the middle of a sentence.
+    let control = pending.control();
+    let stops = async {
+        while script.calls() < 5 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
         }
+        // It has begun to write, and is stopped in the middle of that.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        control.pause().unwrap();
+    };
+    let writes = async {
+        while pending.status_now() == p::TaskState::Running {
+            pending.advance(&lead).await.unwrap();
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(writes, stops)
     })
     .await
     .unwrap();

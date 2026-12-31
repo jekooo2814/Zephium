@@ -463,6 +463,8 @@ enum Cmd {
         crate::VisitSpan,
         Sender<Result<Vec<HistoryVisit>, HistoryPageError>>,
     ),
+    Written(ProfileId, Sender<Option<i64>>),
+    VisitsBetween(ProfileId, Vec<i64>, Sender<Option<Vec<u32>>>),
     ClearHistory(ProfileId, Option<i64>, Sender<Option<u32>>),
     DiscardSessionBackup(ProfileId, Box<dyn FnOnce(bool) + Send>),
     SiteOrigins(ProfileId, String, Box<dyn FnOnce(Vec<String>, bool) + Send>),
@@ -582,7 +584,21 @@ impl SqliteStore {
         use crate::VisitEdit::*;
         if !self.admits_writes()
             || !match &edit {
-                Record(url) => history_url_allowed(url) && url != "about:blank",
+                Record(url, search) => {
+                    history_url_allowed(url)
+                        && url != "about:blank"
+                        && search
+                            .as_ref()
+                            .is_none_or(|s| s.len() <= MAX_HISTORY_QUERY_BYTES)
+                }
+                Words(url, words) => {
+                    history_url_allowed(url)
+                        && !words.is_empty()
+                        && words.len() <= zephium_core::words::MAX_PAGE_WORDS
+                }
+                #[cfg(debug_assertions)]
+                Seed(..) => true,
+                ForgetWords => true,
                 Title(id, text) => *id > 0 && text.len() <= 4096,
                 Remove(id) => *id > 0,
                 Site(site) => zephium_core::browsing_data::is_site_name(site),
@@ -594,6 +610,26 @@ impl SqliteStore {
         let (tx, rx) = mpsc::channel();
         self.tx.try_send(Cmd::EditVisit(profile, edit, tx)).ok()?;
         rx.recv_timeout(STORE_RPC_TIMEOUT).ok().flatten()
+    }
+
+    /// How many rows of this profile were written since it was opened. While
+    /// it stays the same, what was read before still holds.
+    pub fn written(&self, profile: ProfileId) -> Option<i64> {
+        let (tx, rx) = mpsc::channel();
+        self.tx.try_send(Cmd::Written(profile, tx)).ok()?;
+        rx.recv_timeout(STORE_RPC_TIMEOUT).ok()?
+    }
+
+    /// How many visits fall between each of these moments and the next.
+    pub fn visits_between(&self, profile: ProfileId, moments: Vec<i64>) -> Option<Vec<u32>> {
+        if moments.len() > 64 {
+            return None;
+        }
+        let (tx, rx) = mpsc::channel();
+        self.tx
+            .try_send(Cmd::VisitsBetween(profile, moments, tx))
+            .ok()?;
+        rx.recv_timeout(STORE_RPC_TIMEOUT).ok()?
     }
 
     pub fn visits_by_time(
@@ -2503,6 +2539,12 @@ fn actor(
             }
             Some(Cmd::VisitsByTime(profile, span, reply)) => {
                 let _ = reply.send(hub.visits_by_time(profile, &span));
+            }
+            Some(Cmd::Written(profile, reply)) => {
+                let _ = reply.send(hub.written(profile));
+            }
+            Some(Cmd::VisitsBetween(profile, moments, reply)) => {
+                let _ = reply.send(hub.visits_between(profile, &moments));
             }
             Some(Cmd::HistoryPage {
                 profile,

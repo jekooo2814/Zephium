@@ -22,6 +22,7 @@ mod tests;
 mod visit;
 mod work;
 use names::{pick, short};
+pub use pages::{written, written_out};
 use workspace::Key;
 
 type Told<T> = Result<T, Refusal>;
@@ -131,9 +132,9 @@ pub trait Web: Send + Sync {
         client: ResourceId,
         by: &str,
         words: &str,
-    ) -> Result<mpsc::Receiver<workspace::Command>, Error>;
+    ) -> Result<workspace::Commands, Error>;
     fn tell(&self, run: ResourceId, event: workspace::Event);
-    /// Nothing was asked of it for a while.
+    /// What was asked of it last is done, and nothing else was asked since.
     fn rest(&self, run: ResourceId);
     fn end(&self, run: ResourceId, state: TaskState);
     /// The address as it would be opened, unless it is private, local or

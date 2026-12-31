@@ -10,6 +10,9 @@ use zephium_ui::{
     tokens::{radius, space, text, ActiveLook as _, Depth},
 };
 
+/// As much of another workspace is seen while something is held over its row.
+const PREVIEWED: usize = 6;
+
 pub(super) struct Drag {
     pub from: Carry,
     pub lifted: bool,
@@ -255,11 +258,16 @@ impl Shell {
 
     pub(super) fn track_pointer(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
         let owner = cx.weak_entity();
+        let out = self.card_out();
         let held = self.side.drag.is_some();
         let targets = self.side.targets.clone();
         gpui::canvas(
             move |_, _, _| targets.clear(),
             move |bounds, _, window, _| {
+                // These listeners follow the hand beyond the card's hitboxes.
+                if !out {
+                    return;
+                }
                 // A touchpad reports the lift at the current pointer position.
                 let swipe = owner.clone();
                 window.on_mouse_event(move |e: &gpui::ScrollEvent, phase, w, cx| {
@@ -320,7 +328,7 @@ impl Shell {
                 row.inside = preview
                     .outline
                     .iter()
-                    .take(outline::SHORT)
+                    .take(PREVIEWED)
                     .filter_map(|id| preview.cards.iter().find(|card| card.id == *id))
                     .enumerate()
                     .map(|(i, card)| {

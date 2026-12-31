@@ -101,9 +101,8 @@ impl RenderOnce for Dot {
 #[derive(IntoElement)]
 pub struct KeyHint(pub SharedString);
 
-impl RenderOnce for KeyHint {
-    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
-        let look = cx.look();
+impl KeyHint {
+    pub(super) fn caps(&self) -> Vec<String> {
         // Signs stand alone; a named key like "Tab" stays one word.
         let mut caps: Vec<String> = Vec::new();
         let mut word = false;
@@ -119,11 +118,18 @@ impl RenderOnce for KeyHint {
             }
             word = letter;
         }
+        caps
+    }
+}
+
+impl RenderOnce for KeyHint {
+    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+        let look = cx.look();
         div()
             .flex()
             .flex_none()
             .gap(space::s2())
-            .children(caps.into_iter().map(move |cap| {
+            .children(self.caps().into_iter().map(move |cap| {
                 div()
                     .flex()
                     .items_center()
@@ -291,7 +297,7 @@ impl RenderOnce for RunMark {
 
 /// A ring with a light going round it. It is drawn once and turned where it
 /// lies in the finished window, so nothing is drawn again while it goes.
-fn working_ring(side: Pixels, turning: Turning) -> Svg {
+pub(super) fn working_ring(side: Pixels, turning: Turning) -> Svg {
     let ring = svg().path(sign::ring(side)).size(side).flex_none();
     match turning {
         Turning::Going => ring.with_timed_transformation(
@@ -413,6 +419,8 @@ pub enum Lead {
     Picture(Arc<RenderImage>),
     Letter(SharedString),
     Run(RunState),
+    /// An agent somebody else made.
+    Maker(crate::maker::Maker),
     /// The same with the picture of who does it.
     By(RunState, Arc<RenderImage>),
 }
@@ -431,7 +439,16 @@ impl Lead {
                 .size(size::icon_m())
                 .color(ink)
                 .into_any_element(),
-            Self::Picture(picture) => slot.child(site(picture)).into_any_element(),
+            Self::Picture(picture) => slot
+                .child(seen(picture, size::favicon(), look))
+                .into_any_element(),
+            Self::Maker(maker) => slot
+                .child(
+                    crate::maker::MakerMark::new(maker)
+                        .size(size::icon_s())
+                        .ink(ink),
+                )
+                .into_any_element(),
             Self::Letter(name) => slot
                 .child(letter(&name, size::favicon(), look).text_size(size::favicon() * LETTER))
                 .into_any_element(),
@@ -451,6 +468,39 @@ pub fn site(picture: Arc<RenderImage>) -> Img {
     img(picture)
         .size(size::favicon())
         .rounded(size::favicon() / 4.)
+}
+
+/// The same on a light ground where it would be lost: an icon drawn in black
+/// on nothing, in a dark window.
+pub fn seen(picture: Arc<RenderImage>, side: Pixels, look: &Look) -> AnyElement {
+    if look.mode != crate::tokens::Mode::Dark || !black(&picture) {
+        let picture = img(picture).flex_none().size(side);
+        return picture.rounded(side / 4.).into_any_element();
+    }
+    div()
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .size(side)
+        .rounded(side / 4.)
+        .bg(look.ink.primary)
+        .child(img(picture).size(side * 0.75))
+        .into_any_element()
+}
+
+/// Whether a picture is dark on a clear ground, by some of its points.
+fn black(picture: &RenderImage) -> bool {
+    let points = picture.as_bytes(0).unwrap_or_default().as_chunks::<4>().0;
+    let corner = points.first().is_some_and(|p| p[3] < 100);
+    let (mut sum, mut all) = (0u32, 0u32);
+    for [b, g, r, seen] in points.iter().step_by((points.len() / 256).max(1) | 1) {
+        if *seen > 100 {
+            sum += u32::from(*b) + u32::from(*g) + u32::from(*r);
+            all += 3;
+        }
+    }
+    corner && all > 0 && sum / all < 70
 }
 
 /// The first letter of something that has no picture, on a quiet square.
@@ -538,7 +588,6 @@ pub struct AppTile {
     ticked: Option<bool>,
     corner: Pixels,
     press: Option<Handler>,
-    bare: bool,
 }
 
 impl AppTile {
@@ -560,14 +609,8 @@ impl AppTile {
             news: false,
             ticked: None,
             corner: radius::groove(),
-            bare: false,
             press: None,
         }
-    }
-    /// Only its picture at rest. Its ground comes with the pointer.
-    pub fn bare(mut self) -> Self {
-        self.bare = true;
-        self
     }
     /// What it is called, for help and for those who listen.
     pub fn name(mut self, name: impl Into<SharedString>) -> Self {
@@ -581,6 +624,11 @@ impl AppTile {
     /// Takes the width it is given instead of being square.
     pub fn width(mut self, width: Pixels) -> Self {
         self.width = Some(width);
+        self
+    }
+    /// As it stands at the foot of the sidebar.
+    pub fn pinned(mut self) -> Self {
+        self.icon_size = size::icon_l();
         self
     }
     /// The size apps are chosen at.
@@ -617,18 +665,15 @@ impl RenderOnce for AppTile {
         let look = cx.look();
         let touch = Touch::new(&self.id, self.held, window, cx);
         let warm = touch.warm(window, cx);
-        let raised = look.sidebar_pieces == Pieces::Raised && !self.bare;
+        let raised = look.sidebar_pieces == Pieces::Raised;
         let (fill, piece) = (&look.fill, &look.raised);
         let (away, open, over, down) = if raised {
-            let warm = piece.tile_hover;
-            (piece.tile, warm, warm, piece.tile_pressed)
+            let (on, over) = (piece.tile_on, piece.tile_hover);
+            let over = if self.open { on } else { over };
+            (piece.tile, on, over, piece.tile_pressed)
         } else {
             let (over, down) = (fill.quiet_hover, fill.quiet_pressed);
-            if self.bare {
-                (gpui::transparent_black(), fill.slip, fill.quiet, down)
-            } else {
-                (fill.quiet, fill.quiet_on, over, down)
-            }
+            (fill.quiet, fill.quiet_on, over, down)
         };
         let tone = warm.tone(if self.open { open } else { away }, over, down);
         let edge = raised.then(|| {
@@ -649,7 +694,7 @@ impl RenderOnce for AppTile {
             .h(self.height)
             .rounded(self.corner)
             .bg(tone)
-            .when(raised && !warm.down, |el| {
+            .when(raised && !warm.down && !self.open, |el| {
                 el.shadow(look.shadow(look.slip_depth()))
             })
             .when_some(edge, |el, edge| el.lit(self.corner, edge))
