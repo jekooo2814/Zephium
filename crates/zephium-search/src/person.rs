@@ -22,7 +22,115 @@ pub struct Person {
     pub country: Option<[u8; 2]>,
 }
 
-static HERE: RwLock<Option<Person>> = RwLock::new(None);
+/// Where they live and what they pay with, as this computer has it. An agent
+/// goes by it. It never stands in what is asked of a site.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Home {
+    /// Two letters.
+    pub country: String,
+    /// Three letters.
+    pub currency: String,
+    /// What the country is called in English.
+    pub name: String,
+    /// What it is called there.
+    pub there: Vec<String>,
+    /// How its money is written there.
+    pub signs: Vec<String>,
+}
+
+struct Region {
+    person: Option<Person>,
+    home: Option<Home>,
+}
+
+static REGION: RwLock<Region> = RwLock::new(Region {
+    person: None,
+    home: None,
+});
+
+impl Region {
+    fn replace(&mut self, person: Person, home: Option<Home>) {
+        self.person = Some(person);
+        self.home = home.filter(Home::valid);
+    }
+}
+
+#[test]
+fn a_failed_read_clears_the_previous_currency() {
+    let mut region = Region {
+        person: Some(Person::of("en-GB")),
+        home: Some(Home {
+            country: "GB".into(),
+            currency: "GBP".into(),
+            ..Home::default()
+        }),
+    };
+    region.replace(Person::of("pl-PL"), None);
+    assert_eq!(region.person.unwrap().country, Some(*b"PL"));
+    assert!(region.home.is_none());
+}
+
+/// Whether a word is the name, in whichever case it stands: "Polsce" and
+/// "polskie" are of "Polska".
+fn names(word: &str, name: &str, inflected: bool) -> bool {
+    let bare = |word: &str| {
+        let word = word.trim_matches(|c: char| !c.is_alphanumeric());
+        word.to_lowercase().chars().collect::<Vec<_>>()
+    };
+    let (word, name) = (bare(word), bare(name));
+    if name.is_empty() || !inflected || name.len() < 6 {
+        return !name.is_empty() && word == name;
+    }
+    let same = word.iter().zip(&name).take_while(|(a, b)| a == b).count();
+    same + 1 >= name.len() || same + 2 >= name.len() && word.len() == name.len()
+}
+
+impl Home {
+    fn valid(&self) -> bool {
+        let letters = |s: &str, n| s.len() == n && s.bytes().all(|b| b.is_ascii_uppercase());
+        letters(&self.country, 2) && letters(&self.currency, 3)
+    }
+
+    pub fn set(self) {
+        if self.valid()
+            && let Ok(mut region) = REGION.write()
+        {
+            region.home = Some(self);
+        }
+    }
+
+    pub fn get() -> Option<Self> {
+        REGION.read().ok().and_then(|region| region.home.clone())
+    }
+
+    /// The query without the country and its money. What they said themselves
+    /// stays.
+    pub fn leave_out(&self, query: &str, said: &str) -> String {
+        let said: Vec<_> = said.split_whitespace().collect();
+        let mut words: Vec<_> = query.split_whitespace().collect();
+        let exact = [&self.name, &self.currency].into_iter().chain(&self.signs);
+        let exact = exact.map(|name| (name, false));
+        let there = self.there.iter().filter(|name| **name != self.name);
+        let there = there.map(|name| (name, true));
+        for (name, inflected) in exact.chain(there) {
+            let name: Vec<_> = name.split_whitespace().collect();
+            let stands =
+                |words: &[&str]| (words.iter().zip(&name)).all(|(w, n)| names(w, n, inflected));
+            if name.is_empty() || said.windows(name.len()).any(stands) {
+                continue;
+            }
+            while let Some(at) = words.windows(name.len()).position(stands) {
+                words.drain(at..at + name.len());
+                // The "in" of "in Poland".
+                let small = |w: &str| w.len() <= 3 && w.chars().all(char::is_lowercase);
+                if at > 0 && small(words[at - 1]) {
+                    words.remove(at - 1);
+                }
+            }
+        }
+        words.join(" ")
+    }
+}
 
 impl Person {
     /// What is usual where this language and country are.
@@ -50,20 +158,31 @@ impl Person {
 
     /// Whom everything is told to from now on.
     pub fn set(self) {
-        if let Ok(mut here) = HERE.write() {
-            *here = Some(self);
+        if let Ok(mut region) = REGION.write() {
+            region.person = Some(self);
+        }
+    }
+
+    /// Replace both together, even when the new currency is unknown.
+    pub fn set_region(self, home: Option<Home>) {
+        if let Ok(mut region) = REGION.write() {
+            region.replace(self, home);
         }
     }
 
     /// Until it is known who asks, a page is told as it is.
     pub(crate) fn here() -> Option<Self> {
-        HERE.read().ok().and_then(|here| *here)
+        REGION.read().ok().and_then(|region| region.person)
     }
 
     /// The country set on this computer, which its language does not tell:
     /// many who live in Poland have it speak English.
     pub(crate) fn lives_in() -> Option<String> {
-        let country = Self::here()?.country?;
+        Self::here()?.country_code()
+    }
+
+    pub(crate) fn country_code(self) -> Option<String> {
+        let country = self.country?;
         let is_one = country.iter().all(u8::is_ascii_alphabetic);
         is_one.then(|| {
             country
@@ -335,4 +454,44 @@ fn the_weather_is_told_in_their_units() {
     // A country without a language, and nothing at all.
     assert!(!Person::of("pl").feet && Person::of("en").feet);
     assert!(Person::of("").month_first);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn where_they_live_is_not_told_to_a_search() {
+        let home = Home {
+            country: "PL".into(),
+            currency: "PLN".into(),
+            name: "Poland".into(),
+            there: vec!["Poland".into(), "Polska".into()],
+            signs: vec!["zł".into()],
+        };
+        for (asked, told) in [
+            ("WH-1000XM6 price in Poland PLN", "WH-1000XM6 price"),
+            ("figma pro cena w Polsce", "figma pro cena"),
+            ("polskie sklepy słuchawki", "sklepy słuchawki"),
+            ("Polar H10 pulse", "Polar H10 pulse"),
+            ("Polan street", "Polan street"),
+            ("słuchawki do 1200 zł", "słuchawki do 1200"),
+            ("Poland", ""),
+        ] {
+            assert_eq!(home.leave_out(asked, "which one is better"), told);
+        }
+        let asked = "clock change Poland 2027";
+        assert_eq!(
+            home.leave_out(asked, "when do clocks change in Poland?"),
+            asked
+        );
+        let away = Home {
+            name: "United Kingdom".into(),
+            ..home
+        };
+        assert_eq!(
+            away.leave_out("United fans in the United Kingdom", ""),
+            "United fans in"
+        );
+    }
 }

@@ -10,7 +10,9 @@ use zephium_map::{
     FirstLayer, ResultsRead, Wall,
 };
 use zephium_map_driver::{parse_results_page, MAX_RESULTS_SOURCE_BYTES};
-pub use zephium_map_driver::{IllustratedPage, PageTile, Reading, ResultsPage, ResultsSource};
+pub use zephium_map_driver::{
+    IllustratedPage, OpenResults, PagePictures, PageTile, Reading, ResultsPage, ResultsSource,
+};
 
 pub use zephium_map_driver::ResultsInspection;
 
@@ -98,8 +100,8 @@ pub fn result_destination(raw: &str) -> Option<Url> {
 /// Budget for optional page details and artwork from submission, leaving
 /// room for the last layout pass before the four-second mark.
 pub const MAP_READ_BUDGET: Duration = Duration::from_millis(3650);
-/// Windows may need nearly four seconds for a grid before it can paint.
-pub const TAB_TIMEOUT: Duration = Duration::from_secs(if cfg!(windows) { 8 } else { 3 });
+/// A grid can need nearly four seconds before it can paint.
+pub const TAB_TIMEOUT: Duration = Duration::from_secs(8);
 
 impl Request {
     pub fn engine_page(&self, engine: SearchEngine) -> Option<Url> {
@@ -162,9 +164,11 @@ pub fn tile_limit(engine: SearchEngine, url: &Url, continuation: bool) -> usize 
 
 struct Loaded {
     layer: FirstLayer,
+    pieces: Vec<crate::Piece>,
     shown: Vec<Shown>,
     tiles: Vec<PageTile>,
     answers: Vec<answers::Answer>,
+    pictures: Option<PagePictures>,
 }
 
 /// A continuation is only offered to the window displaying the original map.
@@ -174,7 +178,7 @@ impl HiddenPage<'_> {
         let url = request.engine_page(engine).ok_or(Error::Invalid)?;
         let query = request.query.clone();
         let media = media_tab(engine, &url);
-        let (page, tiles) = tokio::time::timeout(
+        let ((page, tiles), pictures) = tokio::time::timeout(
             if media.is_some() {
                 TAB_TIMEOUT
             } else if engine == SearchEngine::Google {
@@ -182,7 +186,7 @@ impl HiddenPage<'_> {
             } else {
                 Duration::from_secs(21)
             },
-            self.reader.illustrated(url, continuation),
+            self.reader.open(url, continuation),
         )
         .await
         .map_err(|_| Error::Unavailable)?
@@ -207,13 +211,19 @@ impl HiddenPage<'_> {
                 let rows = extract(page, engine, query).map(|(layer, _)| layer);
                 let loaded = Loaded {
                     layer: rows.unwrap_or_default(),
+                    pieces: Vec::new(),
                     shown: Vec::new(),
                     tiles,
                     answers,
+                    pictures: None,
                 };
                 return Ok((Ok(loaded), None));
             }
             let mut broken = None;
+            let pieces = match media {
+                Some(Kind::Image) => crate::spread::pieces(&page.html),
+                _ => Vec::new(),
+            };
             let read = extract(page, engine, query).and_then(|(layer, shown)| {
                 broken = super::health::judge(&layer).filter(|_| whole);
                 match broken {
@@ -223,7 +233,7 @@ impl HiddenPage<'_> {
             });
             let found = match read {
                 Err(Error::Wall(Wall::Unreadable))
-                    if answers.iter().any(answers::Answer::stands_alone) =>
+                    if !pieces.is_empty() || answers.iter().any(answers::Answer::stands_alone) =>
                 {
                     Ok(Default::default())
                 }
@@ -233,9 +243,11 @@ impl HiddenPage<'_> {
                 super::languages::prefer(&mut layer, &language);
                 Loaded {
                     layer,
+                    pieces,
                     shown,
                     tiles,
                     answers,
+                    pictures,
                 }
             });
             Ok((found, broken))
@@ -251,27 +263,128 @@ impl HiddenPage<'_> {
         self.read_tab(original, kind).await?.extend(original)
     }
 
+    /// All pictures or videos of what `original` was about.
+    pub async fn spread(&self, original: &Subject, kind: Kind) -> Result<(crate::Spread, Subject)> {
+        if kind == Kind::News {
+            return self.stories(original).await;
+        }
+        let mut original = original.clone();
+        let asked = original.request.clone();
+        original.request.query = original.spread_query(kind);
+        let tab = self.read_tab(&original, kind).await?;
+        let mut pieces = tab.pieces.clone();
+        // What was only read of the rows.
+        let mut found = tab.extend(&original)?;
+        found.request = asked;
+        if pieces.is_empty() {
+            let sheet = crate::Sheet::new(&found);
+            pieces = match kind {
+                Kind::Image => sheet.shots.iter().map(crate::Piece::of_shot).collect(),
+                _ => sheet.clips.iter().map(crate::Piece::of_clip).collect(),
+            };
+        }
+        if pieces.is_empty() {
+            return Err(Error::Unavailable);
+        }
+        let all = crate::Spread {
+            kind,
+            pieces,
+            subject: std::sync::Arc::new(found.clone()),
+        };
+        Ok((all, found))
+    }
+
+    /// Whether another page of the same search may be asked for.
+    fn goes_on(&self, original: &Subject) -> bool {
+        original.engine() == Some(self.engine)
+            && matches!(self.engine, SearchEngine::DuckDuckGo | SearchEngine::Google)
+            && original.request.depth == Depth::Engine
+            && original.request.parts.is_empty()
+            && !original.hits().is_empty()
+            && !original.folded()
+    }
+
+    /// All that happened of late with what `original` was about.
+    async fn stories(&self, original: &Subject) -> Result<(crate::Spread, Subject)> {
+        if self.engine != SearchEngine::Google || !self.goes_on(original) {
+            return Err(Error::Refused);
+        }
+        let mut tab = original.request.clone();
+        tab.parts = vec![Kind::News];
+        let news = self.load(&tab, false).await?;
+        let mut pages = crate::Sheet::stories(&news.answers);
+        if pages.is_empty() {
+            return Err(Error::Unavailable);
+        }
+        // Its rows have the marks of the papers and a small picture of each.
+        let mut rows = Subject::new(original.request.clone())?;
+        let _ = collect(&mut rows, news.layer, None);
+        for page in pages.iter_mut().filter(|page| page.picture.is_none()) {
+            let mut shown = rows.shown.iter();
+            let own = shown.find(|shown| shown.of.as_ref() == Some(&page.url));
+            page.picture = own.map(|shown| crate::Picture {
+                url: shown.picture.clone(),
+                width: None,
+                height: None,
+                shape: None,
+            });
+        }
+        let pieces = pages.iter().map(crate::Piece::of_page).collect();
+        let mut found = original.clone();
+        let told = original.answers().iter().cloned().chain(news.answers);
+        found.answers = told.collect::<Vec<_>>().into();
+        found.stills = rows.take_stills();
+        let tiles = news.tiles.into_iter().map(std::sync::Arc::new);
+        found
+            .tiles
+            .extend(rows.take_tiles().into_iter().chain(tiles));
+        let all = crate::Spread {
+            kind: Kind::News,
+            pieces,
+            subject: std::sync::Arc::new(found.clone()),
+        };
+        Ok((all, found))
+    }
+
     pub async fn read_tab(&self, original: &Subject, kind: Kind) -> Result<MediaTab> {
-        if original.engine() != Some(self.engine)
-            || !matches!(self.engine, SearchEngine::DuckDuckGo | SearchEngine::Google)
-            || original.request.depth != Depth::Engine
-            || !original.request.parts.is_empty()
-            || original.hits().is_empty()
-            || original.folded()
-            || !matches!(kind, Kind::Image | Kind::Video)
-        {
+        if !self.goes_on(original) || !matches!(kind, Kind::Image | Kind::Video) {
             return Err(Error::Refused);
         }
         let mut tab = original.request.clone();
         tab.parts = vec![kind];
-        let Loaded { layer, tiles, .. } = self.load(&tab, true).await?;
+        let Loaded {
+            layer,
+            tiles,
+            pieces,
+            ..
+        } = self.load(&tab, true).await?;
         Ok(MediaTab {
+            pieces,
             request: original.request.clone(),
             engine: self.engine,
             kind,
             layer,
             tiles,
         })
+    }
+}
+
+impl Subject {
+    fn spread_query(&self, kind: Kind) -> String {
+        if kind != Kind::Image {
+            return self.request.query.clone();
+        }
+        let sort =
+            crate::form::Form::of(&crate::Sheet::new(self), crate::form::Computer::here()).sort;
+        crate::spread::pictures_of(&self.request, sort)
+    }
+
+    /// The same tab the wall asked for, opened by the person.
+    pub fn spread_page(&self, kind: Kind) -> Option<Url> {
+        let mut request = self.request.clone();
+        request.query = self.spread_query(kind);
+        request.parts = vec![kind];
+        request.engine_page(self.engine()?)
     }
 }
 
@@ -282,6 +395,7 @@ pub struct MediaTab {
     kind: Kind,
     layer: FirstLayer,
     tiles: Vec<PageTile>,
+    pieces: Vec<crate::Piece>,
 }
 impl MediaTab {
     pub fn extend(self, original: &Subject) -> Result<Subject> {
@@ -726,7 +840,9 @@ impl Source for HiddenPage<'_> {
             layer,
             shown,
             tiles,
-            answers,
+            mut answers,
+            pictures,
+            ..
         } = match loaded {
             // The news are there, and nothing else has to be.
             Err(_) if !stories.is_empty() => {
@@ -743,6 +859,10 @@ impl Source for HiddenPage<'_> {
             };
             subject.stills.extend(stills.into_iter().flatten().cloned());
         }
+        let pictures = pictures.and_then(|pictures| {
+            subject.awaits = answers::from_page(&mut answers);
+            (!subject.awaits.is_empty()).then_some(pictures)
+        });
         subject.answers = stories.into_iter().chain(answers).collect();
         subject.shown = shown.into();
         let tiles = tiles.into_iter().map(std::sync::Arc::new);
@@ -751,6 +871,13 @@ impl Source for HiddenPage<'_> {
         // All of it is there at once, and nobody is shown a part.
         let whole = collect(&mut subject, layer, None);
         publish(&subject);
-        whole.map(|()| subject)
+        whole?;
+        // Its words wait for nothing, and the page closes behind these.
+        if let Some(pictures) = pictures {
+            let asked = std::mem::take(&mut subject.awaits);
+            let came = pictures(asked).await.into_iter();
+            subject.tiles.extend(came.map(std::sync::Arc::new));
+        }
+        Ok(subject)
     }
 }

@@ -1,6 +1,7 @@
 use super::*;
 use crate::shell::board::spoken;
 use crate::shell::side::NO_TITLE;
+use std::rc::Rc;
 use std::sync::Arc;
 use zephium_host::contract::{CanvasView, Content};
 
@@ -35,7 +36,9 @@ impl Shell {
         let mut changed = Vec::new();
         let mut refresh = Vec::new();
         let mut changed_notes = Vec::new();
-        let mut shapes = old.is_none_or(|o| !Arc::ptr_eq(&o.groups, &view.groups));
+        let mut shapes = old.is_none_or(|o| {
+            !Arc::ptr_eq(&o.groups, &view.groups) || o.connections != view.connections
+        });
         let switched = old.is_some_and(|o| o.scope != view.scope);
         let hidden = std::mem::replace(&mut self.unlaid, unlaid);
         let mut board = self.board.borrow_mut();
@@ -184,6 +187,7 @@ impl Shell {
         } else {
             self.canvas.update(cx, |_, cx| cx.notify())
         }
+        self.tell_beside(cx);
         self.open_without_way(window, cx);
         for note in changed_notes {
             self.canvas_note_changed(note, window, cx)
@@ -345,7 +349,7 @@ impl Shell {
     /// drawn itself.
     fn remember_page(&mut self, id: CardId, side: u32, cx: &mut Context<Self>) {
         if let Some(source) = self.store.state.canvas.documents.get(&id).cloned() {
-            if !self.board.borrow().media.needs_picture(id, side) {
+            if !self.board.borrow().media.needs_cover(id, side) {
                 return;
             }
 
@@ -362,13 +366,17 @@ impl Shell {
                     let picture = read.await;
                     let _ = this.update(cx, |s, cx| {
                         s.reads.remove(&id);
-                        if let Some(picture) = picture
-                            && s.store.state.canvas.documents.get(&id) == Some(&expected)
-                        {
-                            s.board.borrow_mut().media.card_ready(id, picture, side, cx);
-                            s.canvas.update(cx, |_, cx| cx.notify());
-                            cx.notify();
+                        if s.store.state.canvas.documents.get(&id) != Some(&expected) {
+                            return;
                         }
+                        let Some(picture) = picture else {
+                            #[cfg(windows)]
+                            s.board.borrow_mut().media.cover_failed(id);
+                            return;
+                        };
+                        s.board.borrow_mut().media.card_ready(id, picture, side, cx);
+                        s.canvas.update(cx, |_, cx| cx.notify());
+                        cx.notify();
                     });
                 }),
             );
@@ -451,7 +459,12 @@ impl Shell {
                 let value = task.await;
                 let _ = this.update_in(cx, |this, window, cx| {
                     this.reads.remove(&id);
-                    if this.card(id).is_none_or(|c| c.changed != revision) {
+                    let now = this.card(id).map(|c| c.changed);
+                    if now != Some(revision) {
+                        // It was moved or written to while it was read.
+                        if now.is_some() && this.visible.contains(&id) {
+                            this.read_card(id, window, cx);
+                        }
                         return;
                     }
                     match value {
@@ -485,10 +498,16 @@ impl Shell {
                                 }) && view.read(cx).text(cx) != body.as_ref()
                             });
                             if replace {
-                                let view = cx.new(|cx| NoteView::new(body, window, cx));
+                                let board = Rc::downgrade(&this.board);
+                                let view = cx.new(|cx| NoteView::new(body, board, window, cx));
                                 let sub =
                                     cx.subscribe(&view, move |this, _, e: &note::Edited, cx| {
                                         this.reads.remove(&id);
+                                        let blank =
+                                            e.0.len() < 64 && note::is_blank(&e.0.to_string());
+                                        if this.fresh_note == Some(id) && !blank {
+                                            this.fresh_note = None;
+                                        }
                                         this.enqueue(m::Ask::Note {
                                             note: Some(note),
                                             text: e.0.clone(),
@@ -510,10 +529,7 @@ impl Shell {
                                 this.notes.insert(id, (view, sub));
                             }
                             if this.focus_note == Some(id) {
-                                this.focus_note = None;
-                                if let Some((view, _)) = this.notes.get(&id) {
-                                    view.update(cx, |v, cx| v.focus(window, cx));
-                                }
+                                this.take_note(window, cx);
                             }
                             this.canvas
                                 .update(cx, |v, cx| v.refresh_view(canvas_id(id), cx));

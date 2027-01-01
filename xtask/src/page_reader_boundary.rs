@@ -203,6 +203,9 @@ fn check_recipes(source: &str) -> Result<(), String> {
         "if(protectedField(active)||active.selectionEnd>active.selectionStart)return\"N\";",
         "if(encoded===\"Q1:outline\")returnoutline();",
         "encoded.startsWith(\"Q1:mark:\"))returnmarkQuote(encoded.slice(8));",
+        "if(encoded===\"Q1:markplace\")returnmarkPlace();",
+        // Of where a mark stands only numbers are said.
+        "return\"A:\"+stringify([innerWidth,innerHeight,box.left,box.top,box.right,box.bottom].map((n)=>Math.max(0,Math.round(n))));",
         "try{quote=parse(encoded);}",
         "if(protectedField(active))return\"N\";",
         "MAX_NODES=48",
@@ -230,7 +233,7 @@ fn check_recipes(source: &str) -> Result<(), String> {
     if !compact.contains(r#"if(encoded==="Q1:captions")returncaptions();"#)
         || compact.contains(".mode=")
         || !compact.contains(r#"if(encoded==="Q1:kind")returnpageKind();"#)
-        || compact.matches("\"Q1:").count() != 17
+        || compact.matches("\"Q1:").count() != 18
     {
         return Err("the recipes gained an invocation".to_owned());
     }
@@ -309,6 +312,8 @@ fn check_recipe_grammar(source: &str) -> Result<(), String> {
         "constOUTLINE:&str=\"Q1:outline\";",
         "constSPOT:&str=\"Q1:spot\";",
         "Kind::Spot=>MAX_SPOT_WIRE_BYTES,",
+        "constMARK_PLACE:&str=\"Q1:markplace\";",
+        "Kind::MarkPlace=>64,",
         "constMARK_PREFIX:&str=\"Q1:mark:\";",
         "letjson=serde_json::to_string(quote).ok()?;",
         "encoded:format!(\"{MARK_PREFIX}{json}\"),",
@@ -333,7 +338,7 @@ fn check_recipe_grammar(source: &str) -> Result<(), String> {
         || !compact.contains(r#"Self{kind:Kind::Category,encoded:"Q1:kind".to_owned(),}"#)
         || !compact.contains("Kind::Category=>10,")
         || !compact.contains("Kind::Category=>crate::page_reader::PageKind::parse(text)")
-        || compact.matches("Self{kind:Kind::").count() != 17
+        || compact.matches("Self{kind:Kind::").count() != 18
     {
         return Err("the recipe grammar gained an invocation".to_owned());
     }
@@ -516,11 +521,30 @@ fn check_host(host: &str, construction: &str, engine: &str) -> Result<(), String
     let host = compact_code(production(host));
     for required in [
         "policy().is_some_and(|policy|!(policy.sensitive)(target))",
-        "if!admits(&url){returnErr(PageReadFailure::Unavailable);}",
+        // Reading goes through `admits` alone.
+        "fnreader_target(&self,id:ItemId,epoch:u64)->Result<String,PageReadFailure>{self.target_where(id,epoch,admits)}",
+        "if!admitted(&url){returnErr(PageReadFailure::Unavailable);}",
+        "ifletErr(_failure)=self.reader_target(id,epoch){returndone(None);}self.recipe_in(id,epoch,recipe,done)",
+        // Pointing by hand also takes a page this computer serves itself.
+        "fnpickable(target:&str)->bool{letserved_here=|target:&str|{url::Url::parse(target).is_ok_and(|url|{matches!(url.scheme(),\"http\"|\"https\")&&zephium_core::navigation::is_loopback(&url)})};admits(target)||enabled()&&served_here(target)}",
+        "fnpicks_from(&self,id:ItemId,epoch:u64)->Result<String,PageReadFailure>{self.target_where(id,epoch,pickable)}",
+        "fnpick_recipe(&mutself,id:ItemId,epoch:u64,recipe:PageRecipe,done:RecipeDone){ifself.picks_from(id,epoch).is_err(){returndone(None);}self.recipe_in(id,epoch,recipe,done)}",
         "ifcommitted.presentation_id().into_raw()!=epoch{returnErr(PageReadFailure::PageChanged);}",
     ] {
         if !host.contains(required) {
             return Err(format!("the reader host lost {required}"));
+        }
+    }
+    // The definition and each reviewed use: a new one widens who is let in.
+    for (name, uses) in [
+        ("target_where(", 3),
+        ("pickable", 3),
+        ("picks_from(", 3),
+        ("pick_recipe(", 6),
+        ("recipe_in(", 3),
+    ] {
+        if host.matches(name).count() != uses {
+            return Err(format!("the reader host changed who uses {name}"));
         }
     }
     let construction = compact_code(construction);
@@ -889,6 +913,41 @@ mod tests {
     fn repository_passes() {
         let repository = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
         check(&repository).expect("page reader boundary");
+    }
+
+    #[test]
+    fn reading_cannot_borrow_the_wider_rule_for_pointing() {
+        let repository = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let host = read(&repository, HOST).unwrap();
+        let construction = read(&repository, CONSTRUCTION).unwrap();
+        let engine = read(&repository, ENGINE).unwrap();
+        check_host(&host, &construction, &engine).expect("the reader host");
+        for (held, loosened) in [
+            (
+                "self.target_where(id, epoch, admits)",
+                "self.target_where(id, epoch, pickable)",
+            ),
+            ("if !admitted(&url) {", "if false {"),
+            (
+                "if let Err(_failure) = self.reader_target(id, epoch) {",
+                "if let Err(_failure) = self.picks_from(id, epoch) {",
+            ),
+            (
+                "admits(target) || enabled() && served_here(target)",
+                "admits(target) || enabled()",
+            ),
+            (
+                "self.pick_recipe(id, epoch, PageRecipe::pick_cancel()",
+                "self.recipe_in(id, epoch, PageRecipe::pick_cancel()",
+            ),
+        ] {
+            let changed = host.replacen(held, loosened, 1);
+            assert_ne!(changed, host, "{held}");
+            assert!(
+                check_host(&changed, &construction, &engine).is_err(),
+                "{loosened}"
+            );
+        }
     }
 
     #[test]

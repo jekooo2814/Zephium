@@ -305,7 +305,9 @@ impl StopView {
             Some(page) => ("On", format!("{}, {page}", self.site).into()),
             None => ("On", self.site.clone()),
         });
-        let why = self.why.clone().map(|why| ("Why", why));
+        // Of what is theirs it is said right under the question.
+        let why = self.why.clone().filter(|_| self.kind != Consequence::Here);
+        let why = why.map(|why| ("Why", why));
         let target = self.target.clone().map(|target| (self.kind.to(), target));
         let cost = self.cost.clone().map(|cost| ("Cost", cost));
         [on, cost, why, target].into_iter().flatten().collect()
@@ -325,6 +327,9 @@ pub enum Consequence {
     Enter,
     /// The same for a program from outside, from now on.
     LetRead,
+    /// Does something with what is theirs, after it read what others wrote,
+    /// or for good.
+    Here,
 }
 
 impl Consequence {
@@ -335,6 +340,7 @@ impl Consequence {
             Self::Publish => "Others will see it as soon as it is up.",
             Self::Pay => "Money leaves your account.",
             Self::Delete => "This removes the selected item.",
+            Self::Here => "It asks because it can’t be undone, or because it read pages of others.",
             Self::Irreversible => "The site may make a change when you continue.",
             Self::Enter => "It only reads. What it finds there goes to the model that answers you.",
             Self::LetRead => {
@@ -349,6 +355,7 @@ impl Consequence {
             Self::Publish => "Publish once",
             Self::Pay => "Pay once",
             Self::Delete => "Delete once",
+            Self::Here => "Go ahead",
             Self::Irreversible => "Allow once",
             Self::Enter => "Open as me",
             Self::LetRead => "Let it read",
@@ -360,6 +367,7 @@ impl Consequence {
         match self {
             _ if manual => "I’ve done it",
             Self::Enter | Self::LetRead => "Not now",
+            Self::Here => "Leave it",
             _ => "I’ll do it",
         }
     }
@@ -370,7 +378,7 @@ impl Consequence {
             Self::Publish => "Where",
             Self::Pay => "With",
             Self::Delete => "What",
-            Self::Irreversible => "On",
+            Self::Irreversible | Self::Here => "On",
             Self::Enter | Self::LetRead => "Pages",
         }
     }
@@ -381,7 +389,7 @@ impl Consequence {
             Self::Publish => Sign::Page,
             Self::Pay => Sign::Lock,
             Self::Delete => Sign::Delete,
-            Self::Irreversible => Sign::Warning,
+            Self::Irreversible | Self::Here => Sign::Warning,
             Self::Enter | Self::LetRead => Sign::Person,
         }
     }
@@ -389,7 +397,7 @@ impl Consequence {
     pub(super) fn tone(self) -> Tone {
         match self {
             Self::Send | Self::Publish | Self::Enter | Self::LetRead => Tone::Plain,
-            Self::Pay | Self::Delete | Self::Irreversible => Tone::Wait,
+            Self::Pay | Self::Delete | Self::Irreversible | Self::Here => Tone::Wait,
         }
     }
 }

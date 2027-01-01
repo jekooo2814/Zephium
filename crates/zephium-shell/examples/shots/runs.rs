@@ -145,6 +145,7 @@ impl Run {
                 site: media::site_name(&p.url).unwrap_or_default().into(),
                 icon: self.icon(&p.url),
                 picture: None,
+                at_line: false,
                 fate: Fate::Read,
             })
             .collect();
@@ -160,13 +161,13 @@ impl Run {
                 site: media::site_name(url).unwrap_or_default().into(),
                 icon: None,
                 picture: None,
+                at_line: false,
                 fate: Fate::Failed,
             }));
         }
         QuestionCard {
             asks: None,
-            early: None,
-            leans: None,
+            given: None,
             hits,
             threads: vec![],
             shows: None,

@@ -9,6 +9,8 @@
 //! `zephium_ui::parts::found`.
 
 mod draw;
+mod form;
+mod gallery;
 mod hand;
 mod ink;
 mod keys;
@@ -19,8 +21,10 @@ pub(super) mod reads;
 mod rows;
 mod several;
 mod steps;
+mod told;
 mod weather;
 
+pub(super) use gallery::Spread;
 pub use ink::Picture;
 pub(super) use ink::{picture, spark, Ink, Z};
 pub(super) use pair::{Compare, Paired, Unlike};
@@ -227,6 +231,8 @@ struct Now {
     touched: bool,
     /// How the canvas lay when it was shown.
     sight: Option<Camera>,
+    /// All of a kind was asked for, and goes out of its branch by itself.
+    wants: Option<zephium_search::form::Grow>,
 }
 
 /// A search that was open when the person left its workspace. One that was
@@ -284,6 +290,7 @@ pub struct SearchLayer {
     /// Retained across workspace changes, scoped to this window.
     presented: std::collections::VecDeque<CardId>,
     reads: reads::Reads,
+    leads: told::Leads,
     laid: place::Laid,
     /// The canvas it stands on, clear of everything over it.
     pub(super) room: Point,
@@ -296,6 +303,12 @@ pub struct SearchLayer {
     opened: HashMap<CardId, Vec<Opened>>,
     /// The one that was looked at last lies beside the list.
     front: Option<CardId>,
+    /// What the cards of the canvas show.
+    pub(super) board: Option<std::rc::Rc<std::cell::RefCell<super::board::Board>>>,
+    /// How it was seen last, for its way back.
+    pub(super) page_seen: Option<super::board::face::Seen>,
+    /// The same of one that has just come.
+    pub(super) page_comes: Option<super::board::face::Seen>,
     /// What else lies on the canvas, for the column to go around.
     taken: Vec<Rect>,
     /// Those that are held against each other, as they stand from the left.
@@ -308,6 +321,7 @@ pub struct SearchLayer {
     picked: Vec<several::Picked>,
     /// The notes about them.
     notes: HashMap<CardId, Note>,
+    walls: gallery::Walls,
 }
 
 /// What stands for a result here, and for its card on the canvas.
@@ -338,6 +352,7 @@ impl SearchLayer {
             earlier: false,
             presented: Default::default(),
             reads: Default::default(),
+            leads: Default::default(),
             laid: Default::default(),
             room: Point::default(),
             breadth: Breadth::default(),
@@ -347,12 +362,16 @@ impl SearchLayer {
             icons: Default::default(),
             opened: HashMap::new(),
             front: None,
+            board: None,
+            page_seen: None,
+            page_comes: None,
             taken: Vec::new(),
             pairs: Vec::new(),
             tied: Vec::new(),
             next_to: None,
             picked: Vec::new(),
             notes: HashMap::new(),
+            walls: Default::default(),
         }
     }
 
@@ -381,11 +400,14 @@ impl SearchLayer {
             self.first_results = None;
             self.finished_map = None;
         }
+        #[cfg(not(windows))]
         crate::person::read();
         let before = self.here();
         self.fold_now(cx);
         self.origin = origin;
         self.room_is(room);
+        let wants = (search.mode == Mode::Everything).then_some(&*search.query);
+        let wants = wants.and_then(zephium_search::wants);
         let mut row = Row::new(search, card, Sheet::default());
         if said.is_some() {
             row.sheet = Arc::new(Sheet::default().answered(said.clone()));
@@ -415,6 +437,7 @@ impl SearchLayer {
             alone: false,
             touched: false,
             sight: None,
+            wants,
         });
         self.join_next(cx);
         self.slow = Some(cx.spawn(async move |this, cx| {
@@ -441,7 +464,9 @@ impl SearchLayer {
         self.picked.clear();
         self.slow = None;
         let marks = self.marks_of_now();
+        self.drop_walls(cx);
         self.leave_other(cx);
+        self.leads.stop();
         self.reads.leave(self.card(), cx);
         self.reads.clear(&marks, cx);
         let Some(Now { mut row, run, .. }) = self.now.take() else {
@@ -551,6 +576,7 @@ impl SearchLayer {
             alone: false,
             touched: false,
             sight: None,
+            wants: None,
         });
         self.arrive(cx);
     }
@@ -579,6 +605,7 @@ impl SearchLayer {
     /// Whether pictures are still on their way.
     pub fn reading(&self) -> bool {
         self.reads.reading()
+            || self.leads.is_coming()
             || self.laid.moving()
             || self
                 .now
@@ -614,6 +641,7 @@ impl SearchLayer {
         }
         now.row.sheet = Arc::new(Sheet::new(&subject).answered(now.row.said.clone()));
         self.reads.only_captured(&subject);
+        self.reads.wait_for_page(subject.awaits());
         let whole = subject.engine().is_some() && now.found();
         now.row.subject = Some(subject);
         self.meet(whole, cx);
@@ -649,11 +677,45 @@ impl SearchLayer {
 
     pub fn finish(&mut self, problem: Option<Error>, cx: &mut Context<Self>) {
         self.slow = None;
+        self.reads.wait_for_page(&[]);
         let Some(now) = &mut self.now else { return };
         now.state = problem.map_or(State::Done, State::Failed);
         self.meet(true, cx);
         self.arrive(cx);
         self.lay(cx);
+        self.show_what_was_asked(cx);
+    }
+
+    /// "obsidian images": all of them go out of their branch, once what was
+    /// found stands there and nobody went on to something else.
+    fn show_what_was_asked(&mut self, cx: &mut Context<Self>) {
+        let is_done = |now: &&mut Now| now.state == State::Done && now.shown.is_some();
+        let now = self.now.as_mut().filter(is_done);
+        let Some(of) = now.and_then(|now| now.wants.take()) else {
+            return;
+        };
+        let has_some = self.sheet().is_some_and(|sheet| match of {
+            zephium_search::form::Grow::Videos => !sheet.clips.is_empty(),
+            _ => !sheet.shots.is_empty(),
+        });
+        if !has_some {
+            return;
+        }
+        let row = self.now.as_ref().map(|now| now.row.search.clone());
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(zephium_ui::motion::FOUND_STANDS)
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                let is_there = this.now.as_ref().is_some_and(|now| {
+                    !now.touched && !now.alone && Some(&now.row.search) == row.as_ref()
+                });
+                if is_there && this.laid.main.is_none() && !this.has_wall() {
+                    this.grow(of, cx);
+                }
+            });
+        })
+        .detach();
     }
 
     /// Shows what was found and asks for its pictures. The words wait for
@@ -696,11 +758,13 @@ impl SearchLayer {
     }
 
     pub(super) fn leave(&mut self, cx: &mut Context<Self>) {
+        self.drop_walls(cx);
         self.reads.leave(self.card(), cx);
         self.clear(cx);
     }
 
     pub fn clear(&mut self, cx: &mut Context<Self>) {
+        self.drop_walls(cx);
         self.reads.clear(&[], cx);
         for mark in self.trail.drain(..).flat_map(|row| row.marks) {
             cx.drop_image(mark, None);
@@ -795,6 +859,7 @@ impl SearchLayer {
             return;
         }
         if open {
+            self.drop_walls(cx);
             self.reads.clear(&[], cx);
             self.now = None;
             self.slow = None;
@@ -811,6 +876,7 @@ impl SearchLayer {
     /// Puts a page of the open search beside its list, in front of others.
     pub(super) fn put_beside(&mut self, page: CardId, cx: &mut Context<Self>) {
         self.front = Some(page);
+        self.walls.under();
         self.lay(cx);
     }
 

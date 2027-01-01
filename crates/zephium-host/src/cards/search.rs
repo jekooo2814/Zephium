@@ -4,6 +4,7 @@ mod over;
 mod rates;
 mod steps;
 pub use steps::{Guide, Visit};
+mod drawn;
 mod tiles;
 use super::*;
 use std::collections::HashMap;
@@ -249,6 +250,14 @@ impl ResultsSource for Search {
     ) -> Reading<Result<zephium_search::IllustratedPage, PageFailure>> {
         self.shown(url, if continuation { For::More } else { For::Person })
     }
+
+    fn open(
+        &self,
+        url: url::Url,
+        continuation: bool,
+    ) -> Reading<Result<zephium_search::OpenResults, PageFailure>> {
+        self.open_page(url, if continuation { For::More } else { For::Person })
+    }
 }
 
 /// The same results pages, read for an agent.
@@ -279,6 +288,15 @@ impl Search {
         url: url::Url,
         of: For,
     ) -> Reading<Result<zephium_search::IllustratedPage, PageFailure>> {
+        let read = self.open_page(url, of);
+        Box::pin(async move { read.await.map(|(page, _)| page) })
+    }
+
+    fn open_page(
+        &self,
+        url: url::Url,
+        of: For,
+    ) -> Reading<Result<zephium_search::OpenResults, PageFailure>> {
         let this = self.clone();
         let continuation = of == For::More;
         Box::pin(async move {
@@ -296,7 +314,7 @@ impl Search {
             let given = given.and_then(|given| given.lock().ok()?.take());
             if let Some(page) = given.filter(|page| same_tab(&page.url, &url)) {
                 zephium_search::check_results_url(engine, &page.url, &query)?;
-                return Ok((page, vec![]));
+                return Ok(((page, vec![]), None));
             }
             // A search typed into the first frame can precede both native
             // policy settlements. Keep the read cancellable during startup.
@@ -330,6 +348,8 @@ impl Search {
             let (lease, send, recv) =
                 Read::begin(&this, fixture.as_deref().unwrap_or(url.as_str()), of, turn).await?;
             let id = lease.id;
+            let mut lease = Some(lease);
+            let mut stays = None;
             let read = async {
                 let mut attempt = 0;
                 let mut first_tile = None;
@@ -338,7 +358,7 @@ impl Search {
                 // Keep the same view through slow hydration and redirects.
                 let primary = engine == SearchEngine::Google && !continuation;
                 let budget = match (continuation, primary) {
-                    (true, _) => 2,
+                    (true, _) => 6,
                     (_, true) => 5,
                     _ => 7,
                 };
@@ -385,9 +405,15 @@ impl Search {
                                 truncated: doc.truncated,
                             };
                             zephium_search::check_results_url(engine, &page.url, &query)?;
+                            // It names all of its pictures, so none is drawn.
+                            if page.html.contains("</main><!--wall:") {
+                                return Ok((page, vec![]));
+                            }
                             // The source validates and parses it off thread. Avoid
                             // parsing the whole page twice for readiness.
-                            let come = if primary && wanted == 0 {
+                            let come = if engine == SearchEngine::Google
+                                && (continuation || wanted == 0)
+                            {
                                 come(&page.html)
                             } else {
                                 Come::Nothing
@@ -397,6 +423,7 @@ impl Search {
                             if matches!(come, Come::Whole | Come::Unknown)
                                 || since.is_some_and(|since| since.elapsed() >= FILLING)
                             {
+                                stays = Some((doc.url, doc.navigation));
                                 return Ok((page, vec![]));
                             }
                             let words = query.clone();
@@ -423,7 +450,10 @@ impl Search {
                             // Give a committed but empty document a few frames to hydrate.
                             // Never reload it or keep polling a settled, unknown layout.
                             if !inspection.pending || !polling() || attempt >= 32 || partial {
-                                if fixture.is_none() && wanted > 0 && !inspection.tiles.is_empty() {
+                                let is_tiled = wanted > 0 && !inspection.tiles.is_empty();
+                                if let Some(lease) =
+                                    lease.take_if(|_| fixture.is_none() && is_tiled)
+                                {
                                     let capture = tiles::capture(
                                         lease,
                                         doc.url,
@@ -466,11 +496,23 @@ impl Search {
                     }
                 }
             };
-            tokio::select! {
+            let page = tokio::select! {
                 biased;
                 _ = send.closed() => Err(PageFailure::Unavailable),
                 result = read => result,
-            }
+            }?;
+            let stays = stays.filter(|_| of == For::Person && !continuation);
+            let pictures = lease.zip(stays).map(|(read, at)| {
+                let page = drawn::Drawn {
+                    read,
+                    events: send,
+                    at,
+                    names: Arc::default(),
+                    side: 0,
+                };
+                page.pictures()
+            });
+            Ok((page, pictures))
         })
     }
 }
@@ -664,6 +706,10 @@ impl Search {
             settings: profile.settings.feed(),
             routes,
         }
+    }
+    /// Whose session its pages are read in.
+    pub(super) fn partition(&self) -> Partition {
+        self.partition
     }
     pub(super) fn anonymous(mut self, partition: Partition) -> Self {
         self.partition = partition;
@@ -1041,7 +1087,55 @@ pub struct SearchView<'a> {
     pub subject: &'a Subject,
 }
 
+/// A blank page keeps the temporary store between the answer and its tabs.
+#[cfg(windows)]
+pub struct SearchSession {
+    engine: Arc<WebviewEngine>,
+    id: ItemId,
+}
+
+#[cfg(windows)]
+impl Drop for SearchSession {
+    fn drop(&mut self) {
+        let _ = self.engine.close(self.id);
+    }
+}
+
 impl WorkspaceSearch {
+    #[cfg(windows)]
+    pub async fn hold_answer(&self, item: ItemId, request: &Request) -> Option<SearchSession> {
+        let search = &self.search;
+        if search.private
+            || request.depth != Depth::Engine
+            || !request.parts.is_empty()
+            || !search.visible.active_scope(self.scope)
+            || self.scope.profile != search.partition.profile()
+            || !search.ready.load(Ordering::Acquire)
+            || !search.can_map()
+        {
+            return None;
+        }
+        let id = ItemId::generate();
+        let (ready, opened) = oneshot::channel();
+        let opened_store = search
+            .engine
+            .hold_search_store(item, id, search.partition, move || {
+                let _ = ready.send(());
+            });
+        if !opened_store {
+            return None;
+        }
+        let session = SearchSession {
+            engine: search.engine.clone(),
+            id,
+        };
+        tokio::time::timeout(Duration::from_secs(2), opened)
+            .await
+            .ok()?
+            .ok()?;
+        Some(session)
+    }
+
     /// Called only on an explicit open. The temporary view never
     /// belongs to a card, so its intermediate URL cannot enter history.
     pub async fn follow_result(&self, subject: &Subject, link: &url::Url) -> Option<url::Url> {
@@ -1094,24 +1188,25 @@ impl WorkspaceSearch {
             .flatten()
     }
 
-    /// Only the window holding the original map may open another engine tab.
-    pub async fn media(
+    /// All pictures or videos of what was found, read once when they are asked
+    /// for.
+    pub async fn spread(
         &self,
         subject: &Subject,
         kind: zephium_search::Kind,
-    ) -> zephium_search::Result<zephium_search::MediaTab> {
+    ) -> zephium_search::Result<(zephium_search::Spread, Subject)> {
+        // Only the window that holds the search may open another tab of it.
         if !self.search.visible.active_scope(self.scope)
             || self.scope.profile != self.search.partition.profile()
             || !self.search.can_map()
         {
             return Err(zephium_search::Error::Refused);
         }
-        HiddenPage {
+        let page = HiddenPage {
             reader: &self.search,
             engine: self.search.engine_choice(),
-        }
-        .read_tab(subject, kind)
-        .await
+        };
+        page.spread(subject, kind).await
     }
 
     pub async fn suggest(
@@ -1123,6 +1218,24 @@ impl WorkspaceSearch {
             .suggest(self.scope, self.revision, input, publish)
             .await
     }
+    /// The picture the open page names as its own. Nothing is asked of its
+    /// site: the address is read off the page as it stands.
+    pub async fn own_picture(&self, item: ItemId, address: String) -> Option<url::Url> {
+        let search = &self.search;
+        let doc = search.hidden.once(&search.engine, item).await?.ok()?;
+        if doc.url != address {
+            return None;
+        }
+        let page = ResultsPage {
+            url: url::Url::parse(&doc.url).ok()?,
+            html: doc.html.0,
+            truncated: doc.truncated,
+        };
+        tokio::task::spawn_blocking(move || zephium_search::named_picture(&page))
+            .await
+            .ok()?
+    }
+
     /// What the engine shows on its own page, which the person has open to
     /// answer a question it had. None for as long as it still asks, and where
     /// nothing on it is known here.

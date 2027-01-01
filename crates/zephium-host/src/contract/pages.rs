@@ -60,6 +60,14 @@ impl From<Vec<u8>> for PictureBytes {
     }
 }
 
+/// A page with words marked on it.
+pub struct AtLine {
+    pub picture: Vec<u8>,
+    /// How wide and high the page is in view, and the left, top, right and
+    /// bottom of the words in that.
+    pub place: [u32; 6],
+}
+
 /// What pages report.
 #[derive(Clone, Debug)]
 pub enum PageEvent {
@@ -140,6 +148,16 @@ pub enum PageEvent {
         url: String,
         icon: image::RgbaImage,
     },
+}
+
+/// One thing on a page that the person pointed at.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Pointed {
+    /// What it is, in a few words.
+    pub label: String,
+    pub text: String,
+    /// How the page itself finds it.
+    pub selector: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -499,7 +517,7 @@ impl MainThread {
             let _ = self.engine.exit_fullscreen(item);
         }
         self.cancel_icon(id);
-        self.positions.transferred(id);
+        self.positions.transfer(id, &mut to.positions);
         self.frame.remove(&id);
         self.items.remove(&item);
         self.children.retain(|_, c| c.opener != item);
@@ -634,6 +652,13 @@ impl MainThread {
             }
         }
         if self.canvas.scope == canvas.scope {
+            // A stopped preview has no resident view for the partition check
+            // below. Its refusal must not prevent a committed visit.
+            self.stopped.retain(|id, _| {
+                !self.canvas.bindings.anonymous.contains(id)
+                    || canvas.bindings.anonymous.contains(id)
+                    || !canvas.bindings.pages.contains(id)
+            });
             let removed: Vec<_> = self
                 .canvas
                 .bindings
@@ -939,6 +964,9 @@ impl MainThread {
     pub fn search_pictures(&self) -> Option<zephium_search::Pictures> {
         self.core.search_pictures()
     }
+    pub fn page_check(&self) -> Option<crate::cards::PageCheck> {
+        self.core.page_check()
+    }
     pub fn search(&self) -> Option<Search> {
         Some(self.search.clone())
     }
@@ -1169,18 +1197,20 @@ impl MainThread {
         if own.is_none() && !zephium_core::navigation::is_allowed_str(url) {
             return false;
         }
+        self.sample(id);
         self.core.withdraw(id);
-        // A view is made for sites or for one extension, never for both.
-        if cfg!(target_os = "macos")
-            && self.resident(id).is_some_and(|p| {
-                let now = if p.url.is_empty() {
-                    &p.state.url
-                } else {
-                    &p.url
-                };
-                zephium_core::navigation::extension_page(now) != own
-            })
-        {
+        // A view is made for sites, for one extension or for what lies in one
+        // folder, never for two of them.
+        let other = self.resident(id).is_some_and(|p| {
+            let now = if p.url.is_empty() {
+                &p.state.url
+            } else {
+                &p.url
+            };
+            cfg!(target_os = "macos") && zephium_core::navigation::extension_page(now) != own
+                || zephium_engine::Local::of(now) != zephium_engine::Local::of(url)
+        });
+        if other {
             self.release(id);
             self.stopped.remove(&id);
             let opened = self.open(id, url, None);
@@ -1195,6 +1225,7 @@ impl MainThread {
 
     pub fn back(&mut self, id: CardId) {
         if let Some(item) = self.resident(id).map(|p| p.item) {
+            self.sample(id);
             self.core.withdraw(id);
             let _ = self.engine.go_back(item);
         }
@@ -1202,6 +1233,7 @@ impl MainThread {
 
     pub fn forward(&mut self, id: CardId) {
         if let Some(item) = self.resident(id).map(|p| p.item) {
+            self.sample(id);
             self.core.withdraw(id);
             let _ = self.engine.go_forward(item);
         }
@@ -1219,6 +1251,7 @@ impl MainThread {
             return self.reload(id);
         }
         if let Some(item) = self.resident(id).map(|p| p.item) {
+            self.sample(id);
             self.stopped.remove(&id);
             self.core.withdraw(id);
             let _ = self.engine.hard_reload(item);
@@ -1255,6 +1288,7 @@ impl MainThread {
         self.stopped.remove(&id);
         self.publish();
         if let Some(item) = self.resident(id).map(|p| p.item) {
+            self.sample(id);
             self.core.withdraw(id);
             let _ = self.engine.reload(item);
         }
@@ -1474,7 +1508,7 @@ impl MainThread {
     fn hide_unused(&mut self) {
         for (id, p) in &mut self.pages {
             if p.shown && !self.frame.contains(id) {
-                self.positions.sample(&self.engine, *id, p);
+                self.positions.sample(&self.engine, *id, p, false);
                 p.shown = false;
                 p.frames = 0;
                 self.core.show(*id, false);
@@ -1623,14 +1657,10 @@ impl Window {
                 kind: r.kind,
             },
             #[cfg(windows)]
-            Question::Panel(crate::cards::Panel::Device { origin, camera, .. }) => Allowed {
+            Question::Panel(crate::cards::Panel::Device { origin, kind, .. }) => Allowed {
                 allow,
                 origin: origin.clone(),
-                kind: zephium_core::permissions::PagePermissionRequestKind::Single(if *camera {
-                    zephium_core::permissions::PagePermissionKind::Camera
-                } else {
-                    zephium_core::permissions::PagePermissionKind::Microphone
-                }),
+                kind: *kind,
             },
             #[cfg(windows)]
             Question::Panel(crate::cards::Panel::Notifications { origin }) => Allowed {
@@ -1760,6 +1790,59 @@ impl Window {
         Some(recv)
     }
 
+    /// Goes to these words on a page that is on screen and marks them there for
+    /// a moment. Says whether they stand on it.
+    pub fn show_line(
+        &self,
+        main: &MainThread,
+        id: CardId,
+        words: String,
+    ) -> Option<tokio::sync::oneshot::Receiver<bool>> {
+        let (item, nav) = self.on_screen(main, id)?;
+        let (send, recv) = tokio::sync::oneshot::channel();
+        let spot = [String::new(), words, String::new()];
+        main.engine
+            .page_mark_spot(item, nav.into_raw(), spot, move |found| {
+                let _ = send.send(found);
+            });
+        Some(recv)
+    }
+
+    /// All that page shows now, and where in it the words stand that
+    /// [`Self::show_line`] marked. None once something lies over them.
+    pub fn at_line(
+        &self,
+        main: &MainThread,
+        id: CardId,
+    ) -> Option<tokio::sync::oneshot::Receiver<Option<AtLine>>> {
+        let (item, nav) = self.on_screen(main, id)?;
+        let page = main.resident(id)?;
+        let target = TabPreviewTarget {
+            scroll_y: 0,
+            window: page.stage,
+            id: item,
+            url: page.url.clone(),
+            navigation: Some(nav),
+            timing: TabPreviewTiming::BeforeLayout,
+        };
+        let engine = main.engine.clone();
+        let (send, recv) = tokio::sync::oneshot::channel();
+        main.engine
+            .page_mark_place(item, nav.into_raw(), move |place| {
+                let Some(place) = place else {
+                    let _ = send.send(None);
+                    return;
+                };
+                engine.capture_screen_page(
+                    target,
+                    Box::new(move |bytes| {
+                        let _ = send.send(bytes.map(|picture| AtLine { picture, place }));
+                    }),
+                );
+            });
+        Some(recv)
+    }
+
     /// Whether words of a card's page may be taken from it: never in a
     /// private window, nor from a page read without an account.
     pub(super) fn may_quote(&self, id: CardId) -> bool {
@@ -1772,7 +1855,15 @@ impl Window {
         main: &MainThread,
         id: CardId,
     ) -> Option<(ItemId, NavigationPresentationId)> {
-        if !self.may_quote(id) || !self.owns(main, id) {
+        self.may_quote(id).then(|| self.on_screen(main, id))?
+    }
+
+    fn on_screen(
+        &self,
+        main: &MainThread,
+        id: CardId,
+    ) -> Option<(ItemId, NavigationPresentationId)> {
+        if !self.owns(main, id) {
             return None;
         }
         let page = main.resident(id).filter(|_| !main.core.own(id))?;
@@ -1799,6 +1890,41 @@ impl Window {
                 }));
             });
         Some(recv)
+    }
+
+    /// The person points at one thing on a card's page with their own hand,
+    /// also on one an agent made in a folder here, which nobody else sees.
+    /// Nothing comes of it once they let it be, or the page is another one.
+    pub fn point_at(
+        &self,
+        main: &MainThread,
+        id: CardId,
+        still: bool,
+    ) -> Option<tokio::sync::oneshot::Receiver<Option<Pointed>>> {
+        let url = self.issued.canvas.addresses.get(&id);
+        let made = !self.private && url.is_some_and(|url| zephium_product::outside::made_here(url));
+        let (item, nav) = (made || self.may_quote(id)).then(|| self.on_screen(main, id))??;
+        let (send, recv) = tokio::sync::oneshot::channel();
+        let engine = main.engine.clone();
+        main.engine
+            .page_pick(item, nav.into_raw(), still, move |picked| {
+                // What was picked stands in the field: no mark stays on the page.
+                if let Ok(picked) = &picked {
+                    engine.page_pick_clear(item, picked.pick);
+                }
+                let _ = send.send(picked.ok().map(|p| Pointed {
+                    label: p.label,
+                    text: p.text,
+                    selector: p.selector,
+                }));
+            });
+        Some(recv)
+    }
+    /// They point at nothing any more.
+    pub fn stop_pointing(&self, main: &MainThread, id: CardId) {
+        if let Some(page) = main.resident(id).filter(|_| self.owns(main, id)) {
+            main.engine.page_pick_cancel(page.item);
+        }
     }
 
     /// Where the words selected on a card's page stand, under the same terms

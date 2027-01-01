@@ -283,7 +283,8 @@ impl Shell {
     pub fn save_camera(&self, cx: &gpui::App) {
         let product = &self.store;
         let canvas = self.canvas.read(cx);
-        let camera = canvas.home().unwrap_or_else(|| canvas.camera());
+        // On its way somewhere, that is where they are to find it again.
+        let camera = canvas.heading();
         let value = m::Camera {
             x: camera.center.x.round() as i32,
             y: camera.center.y.round() as i32,
@@ -325,6 +326,7 @@ impl Shell {
                 }
             }
         }));
+        self.take_orders(window, cx);
         let startup = if self.store.launching && !self.store.link.private {
             self.store.state.settings.value.value(Preference::Startup)
         } else {
@@ -464,6 +466,7 @@ impl Shell {
         let waiting = self.finish_tasks(cx);
         let starting = self.starting_task();
         self.updates.take();
+        self.orders.take();
         self._subs.clear();
         self.details_at_rest.take();
         self.captures.clear();
@@ -573,6 +576,9 @@ impl Shell {
             if before.value(Preference::Tools) != now.value(Preference::Tools) {
                 self.read_pins(&now.value(Preference::Tools), cx);
             }
+            if before.value(Preference::Width) != now.value(Preference::Width) {
+                self.read_width(&now.value(Preference::Width), cx);
+            }
             if before.value(Preference::Sidebar) != now.value(Preference::Sidebar) {
                 self.follow_kept(cx);
             }
@@ -642,6 +648,7 @@ impl Shell {
         }
         if canvas || rollback {
             self.canvas_changed(&old.canvas, window, cx);
+            self.comes_to_stand(cx);
         }
         let runs = apply(&self.models.runs, &frame.runs, cx);
         if places
@@ -759,10 +766,11 @@ impl Shell {
             }
         }
         if let Some(id) = reveal
-            && let Some(card) = self.card(id)
+            && let Some(card) = self.card(id).cloned()
+            && !self.opened_at_work(&card, cx)
         {
-            let (rect, of_run) = (card.bounds.rect(), self.is_run_card(card));
-            if self.read_for_answer(card) {
+            let (rect, of_run) = (card.bounds.rect(), self.is_run_card(&card));
+            if self.read_for_answer(&card) {
                 // It is read where the question stands, and the view stays.
             } else if of_run {
                 self.follow_card(rect, cx);
@@ -790,6 +798,7 @@ impl Shell {
         } else if self.place == Place::Canvas {
             self.come_in(cx);
         }
+        self.settles(window, cx);
     }
     pub(super) fn result_saved(
         &mut self,
@@ -859,19 +868,19 @@ fn plain(question: crate::pages::Question) -> (String, ask::Question) {
         PagePermissionKind as Kind, PagePermissionRequestKind as Asked,
     };
     let site = |origin: &zephium_core::permissions::PageOrigin| host(origin.as_ref());
+    let access = |kind| {
+        ask::Question::Access(match kind {
+            Asked::CameraAndMicrophone => ask::Access::CameraAndMicrophone,
+            Asked::Single(Kind::Camera) => ask::Access::Camera,
+            Asked::Single(Kind::Microphone) => ask::Access::Microphone,
+            Asked::Single(Kind::Geolocation) => ask::Access::Location,
+            Asked::Single(Kind::Notifications) => ask::Access::Notifications,
+            Asked::Single(Kind::ClipboardRead) => ask::Access::Clipboard,
+        })
+    };
     match question {
         From::Permission(r) if r.blocked_by_system => (site(&r.origin), ask::Question::LocationOff),
-        From::Permission(r) => (
-            site(&r.origin),
-            ask::Question::Access(match r.kind {
-                Asked::CameraAndMicrophone => ask::Access::CameraAndMicrophone,
-                Asked::Single(Kind::Camera) => ask::Access::Camera,
-                Asked::Single(Kind::Microphone) => ask::Access::Microphone,
-                Asked::Single(Kind::Geolocation) => ask::Access::Location,
-                Asked::Single(Kind::Notifications) => ask::Access::Notifications,
-                Asked::Single(Kind::ClipboardRead) => ask::Access::Clipboard,
-            }),
-        ),
+        From::Permission(r) => (site(&r.origin), access(r.kind)),
         From::Download(r) => (
             site(&r.site),
             ask::Question::Download {
@@ -898,14 +907,7 @@ fn plain(question: crate::pages::Question) -> (String, ask::Question) {
             },
         ),
         #[cfg(windows)]
-        From::Panel(Panel::Device { origin, camera, .. }) => (
-            site(&origin),
-            ask::Question::Access(if camera {
-                ask::Access::Camera
-            } else {
-                ask::Access::Microphone
-            }),
-        ),
+        From::Panel(Panel::Device { origin, kind, .. }) => (site(&origin), access(kind)),
         #[cfg(windows)]
         From::Panel(Panel::Location { origin }) => {
             (site(&origin), ask::Question::Access(ask::Access::Location))
@@ -961,4 +963,21 @@ fn host(origin: &str) -> String {
         .split_once("://")
         .map_or(origin, |(_, host)| host)
         .to_owned()
+}
+
+#[cfg(windows)]
+#[test]
+fn a_paired_frame_request_names_the_requesting_site_and_both_devices() {
+    use zephium_core::permissions::{PageOrigin, PagePermissionRequestKind};
+    let panel = crate::pages::Panel::Device {
+        origin: PageOrigin::parse_exact("http://127.0.0.1:8000").unwrap(),
+        kind: PagePermissionRequestKind::CameraAndMicrophone,
+        require_prompt: false,
+    };
+    let (site, question) = plain(crate::pages::Question::Panel(panel));
+    assert_eq!(site, "127.0.0.1:8000");
+    assert_eq!(
+        question,
+        ask::Question::Access(ask::Access::CameraAndMicrophone)
+    );
 }
