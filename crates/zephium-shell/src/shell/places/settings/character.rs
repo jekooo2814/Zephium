@@ -1,7 +1,7 @@
 //! Who does the work: its character, its feathers and its name.
 
 use super::*;
-use crate::shell::creature::{chosen, tile, Creature, Kin, State};
+use crate::shell::creature::{chosen, tile, Creature, Kin, State, NAME as ITS_OWN};
 use zephium_ui::parts::Word;
 
 /// A long name would push away what it does.
@@ -24,19 +24,15 @@ impl Shell {
                 it
             }
         };
-        let (other, state) = it.update(cx, |it, cx| {
-            let other = it.become_kin(now, cx);
+        let state = it.update(cx, |it, cx| {
+            it.become_kin(now, cx);
             if !works {
                 it.to(State::Sleeps, still, cx);
             } else if self.everyday.settings.slept {
                 it.to(State::Rests, still, cx);
             }
-            (other, it.state())
+            it.state()
         });
-        if other {
-            // The name it goes by, unless it was given one.
-            self.everyday.settings.typed.remove("character-name");
-        }
         self.everyday.settings.slept = !works;
         let look = cx.look();
 
@@ -80,7 +76,7 @@ impl Shell {
                 label,
                 chosen,
             )
-            .child(tile(kin, size::control_l() + space::s8()))
+            .child(tile(kin, size::control_l()))
             .on_press(press)
         };
         let mut seen = Vec::new();
@@ -107,31 +103,24 @@ impl Shell {
                         .child(words)
                         .child(div().text_color(look.ink.tertiary).child(now)),
                 )
-                .child(div().flex().gap(space::s6()).children(tiles))
+                .child(div().flex().flex_wrap().gap(space::s6()).children(tiles))
         };
-        let called = match self.word(P::CharacterName, "") {
-            name if name.is_empty() => now.who().to_owned(),
-            name => name,
-        };
+        let called = crate::shell::creature::called();
         let name = self.typed(
             "character-name",
-            now.who(),
-            called,
+            ITS_OWN,
+            called.to_string(),
             move |this, words, cx| {
                 let name: String = words.chars().take(NAME).collect();
                 // Its own name is not something to keep.
-                let name = if name == now.who() {
-                    String::new()
-                } else {
-                    name
-                };
+                let name = if name == ITS_OWN { String::new() } else { name };
                 this.set(P::CharacterName, V::Text(name), cx);
                 false
             },
             w,
             cx,
         );
-        let wide = size::kept() * 2.08;
+        let wide = size::kept() * 1.9;
         let choices = div()
             .flex_none()
             .w(wide)
@@ -146,26 +135,22 @@ impl Shell {
                     .child(now.about()),
             )
             .child(row("Character", now.who(), who))
-            .children(now.feathers().map(|now| row("Feathers", now, coats)));
+            .children(now.feathers().map(|now| row("Colour", now, coats)));
         let whole = div()
             .w_full()
             // As high for those without feathers, so nothing under it moves.
             .min_h(size::kept() * 2.6)
             .p(space::s12())
             .flex()
+            .flex_wrap()
+            .justify_center()
             .gap(space::s16())
             .child(stage)
-            .child(
-                div()
-                    .flex_none()
-                    .w(gpui::px(1.))
-                    .bg(look.ink.faint.opacity(0.5)),
-            )
             .child(choices);
         Part::new(
             "",
             vec![(
-                "character face agent pip puff pebble kite bird cloud stone name feathers look"
+                "character face agent pip puff pebble kite bird cloud stone name feathers colour look"
                     .into(),
                 whole.into_any_element(),
             )],

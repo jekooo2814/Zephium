@@ -38,12 +38,13 @@ impl Shell {
 
     /// Everything in the window, from the back to the front.
     fn parts(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        self.follow_tools();
+        self.follow_tools(cx);
         let now = cx.background_executor().now();
         // The sidebar and the canvas's own side are one movement.
         let mut moving = self.tools.kept.step(now);
         moving |= self.tools.out.step(now);
         moving |= self.tools.aside.step(now);
+        moving |= self.tools.step_width(now);
         for spring in [&mut self.dock, &mut self.top] {
             moving |= spring.step(now);
         }
@@ -108,10 +109,9 @@ impl Shell {
         self.find_spot();
         self.keep_aside(window, cx);
         let drawn = self.render_field(well, self.beside(), window, cx);
-        self.keep_spoken(window, cx);
         self.keep_clear(cx);
         let mut overlays = Vec::new();
-        let head = self.render_head(well, cx);
+        let head = self.render_head(well, (drawn.covers, drawn.closed), cx);
         let caption = (self.chrome == Chrome::Windows).then(|| captions(window, cx));
         let switcher = self.render_switcher(well.size.width, window, cx);
         let placed = self.places.open.is_some();
@@ -294,13 +294,24 @@ impl Shell {
             overlays.push(b);
             el
         });
+        // By the time the side draws, the canvas has already reported focus.
+        if self.tools.out.part() > 0.
+            && let Some(place) = self.tools.tool.whole()
+        {
+            self.arrive_once(place, window, cx);
+        }
         let account = self.account_sheet(cx);
         if account.is_some() || self.carrying_page() {
             overlays.push(gpui::Bounds::new(Default::default(), well.size))
         }
-        let downloads = self.render_downloads(cw, ch, cx).map(|(el, b)| {
+        let downloads = self.render_downloads(ch, window, cx).map(|(el, b)| {
             overlays.push(b);
-            el
+            // What the field opens over it takes its place for as long.
+            let card = drawn
+                .card
+                .filter(|(at, _)| at.intersects(&(b + well.origin)));
+            let part = card.map_or(0., |(_, shown)| shown);
+            div().absolute().size_full().opacity(1. - part).child(el)
         });
         let permission = self.render_outside(cw, ch, cx).map(|(el, b)| {
             overlays.push(b);
@@ -364,6 +375,11 @@ impl Shell {
                 self.render_offers(well, strong, window, cx)
             }
         });
+        #[cfg(test)]
+        let drawn_form = super::pictures::form::layer(cx);
+        #[cfg(not(test))]
+        let drawn_form: Option<AnyElement> = None;
+        let offers = offers.filter(|_| drawn_form.is_none());
         let content = place()
             .id("content")
             .when(self.speaks_to_session(), |el| {
@@ -475,6 +491,9 @@ impl Shell {
                         if !self.session_layer.read(cx).is_empty() {
                             layers = layers.child(self.session_layer.clone().cached(fill()));
                         }
+                        if !self.around.read(cx).is_empty() {
+                            layers = layers.child(self.around.clone().cached(fill()));
+                        }
                         el.child(layers)
                     })
                     .on_mouse_down(
@@ -488,6 +507,7 @@ impl Shell {
             .children(offers)
             .children(panel)
             .children(stopped)
+            .children(drawn_form)
             .child(head);
         // The tools of the canvas come with its first card, where the papers
         // have made room.
@@ -514,7 +534,6 @@ impl Shell {
             .children(grab)
             .children(recorder)
             .children(review)
-            .children(downloads)
             .children(notices)
             .children(said)
             .children(permission)
@@ -524,6 +543,7 @@ impl Shell {
         let mut parts = vec![ground::material(px(0.), &look).into_any_element()];
         parts.push(within(content.into_any_element()));
         parts.push(ground::turning(seen).into_any_element());
+        parts.extend(downloads.map(|el| within(place().child(el).into_any_element())));
         parts.push(drawn.outline.into_any_element());
         parts.push(drawn.field.into_any_element());
         parts.push(head::rim(self.chrome).into_any_element());
@@ -554,6 +574,7 @@ impl Render for Shell {
         #[cfg(any(test, feature = "measure"))]
         crate::shell::bench::SHELL.with(|n| n.set(n.get() + 1));
         self.account_time(window);
+        self.capture_changes(cx);
         self.follow_layers(window, cx);
         self.follow_bell(window, cx);
         self.tell_extensions();
@@ -790,6 +811,26 @@ impl Shell {
                 this.open_both(a, b, window, cx)
             });
             with.push(both.sign(Sign::Split));
+        }
+        // Everything that can go along goes, or it is not offered.
+        if many > 0 && selected.iter().all(|id| !self.given_card(*id).is_empty()) {
+            for (i, to) in self.working.installed.iter().take(3).enumerate() {
+                let (maker, who) = super::sessions::known(to);
+                let to = to.clone();
+                let press = self.on_shell(cx, move |s, w, cx| {
+                    let handed = super::sessions::Handed {
+                        to: to.clone(),
+                        words: String::new(),
+                        this: true,
+                    };
+                    s.give_over(handed, w, cx)
+                });
+                with.push(
+                    zephium_ui::parts::MenuItem::new(("give", i), format!("Give to {who}"))
+                        .lead(zephium_ui::maker::MakerMark::new(maker).size(size::icon_s()))
+                        .on_press(press),
+                );
+            }
         }
         if many > 1 {
             let group = self.item("group", "Group", cx, |this, _, cx| {

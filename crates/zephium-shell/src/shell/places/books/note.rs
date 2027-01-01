@@ -58,9 +58,31 @@ pub(crate) trait Desk: Sized + 'static {
     /// After trouble with something else than keeping it.
     fn try_again(&mut self, w: &mut Window, cx: &mut Context<Self>);
     fn say(&mut self, words: &'static str, cx: &mut Context<Self>);
+    /// The room above the first line, where what is scrolled away still passes.
+    fn room_above(&self) -> gpui::Pixels {
+        gpui::Pixels::ZERO
+    }
     /// How much room to press on there is below the last line.
     fn room_below(&self) -> gpui::Pixels {
         zephium_ui::tokens::size::menu_wide()
+    }
+    /// What is said of the note under its heading, and after its last line.
+    fn under_name(&self, _: gpui::Pixels, _: &Context<Self>) -> Option<gpui::AnyElement> {
+        None
+    }
+    fn under_all(&self, _: &Context<Self>) -> Option<gpui::AnyElement> {
+        None
+    }
+    /// A task that has a line of its own, where there is more to it than its
+    /// name.
+    fn draw_task(
+        &self,
+        _: usize,
+        _: ResourceId,
+        _: &str,
+        _: &Context<Self>,
+    ) -> Option<gpui::AnyElement> {
+        None
     }
     fn still(&self) -> bool;
     fn day(&self) -> zephium_core::tasks::Date;
@@ -141,6 +163,8 @@ impl TypingTime {
 pub(super) struct Document {
     pub(super) prose: std::collections::BTreeMap<usize, Prose>,
     pub(super) fences: Vec<usize>,
+    /// Its headings, read once for each change of them.
+    pub(super) heads: Option<std::rc::Rc<Vec<(usize, u8, gpui::SharedString)>>>,
     pub(super) summary: NoteSummary,
     pub(super) body: Rope,
     pub(super) choice: usize,
@@ -174,11 +198,22 @@ pub(super) struct Document {
     pub(super) images: std::collections::BTreeMap<usize, Picture>,
 }
 impl Document {
+    /// More lines than this fill any piece they are shown in.
+    const SHORT: usize = 60;
+
     pub(super) fn new(record: NoteRecord) -> Self {
         let body = Rope::from_str(&record.markdown);
         let list = ListState::new(body.lines_len(), ListAlignment::Top, Default::default());
+        // How high a short one is has to be known where it has only the room
+        // that it needs.
+        let list = if body.lines_len() <= Self::SHORT {
+            list.measure_all()
+        } else {
+            list
+        };
         Self {
             prose: Default::default(),
+            heads: None,
             fences: record
                 .markdown
                 .lines()
@@ -229,6 +264,32 @@ impl Document {
         }
         maybe.retain(|&row| self.fenced(row));
         self.fences = maybe;
+    }
+    /// The headings in it, how deep each lies and where.
+    pub(super) fn heads(&mut self) -> std::rc::Rc<Vec<(usize, u8, gpui::SharedString)>> {
+        if let Some(heads) = &self.heads {
+            return heads.clone();
+        }
+        let mut heads = Vec::new();
+        for row in 0..self.body.lines_len() {
+            let line = self.body.slice_line(row);
+            let deep = line.chars().take(4).take_while(|c| *c == '#').count();
+            if !(1..=3).contains(&deep) || line.chars().nth(deep) != Some(' ') || self.in_code(row)
+            {
+                continue;
+            }
+            let line = line.to_string();
+            let mut said = String::new();
+            for run in zephium_host::product::paragraph(line[deep..].trim()) {
+                said.push_str(&run.text);
+            }
+            if !said.is_empty() {
+                heads.push((row, deep as u8, said.into()));
+            }
+        }
+        let heads = std::rc::Rc::new(heads);
+        self.heads = Some(heads.clone());
+        heads
     }
     pub(super) fn fenced(&self, row: usize) -> bool {
         let line = self.body.slice_line(row);
@@ -282,6 +343,7 @@ impl Document {
         let n = self.body.lines_len();
         let edited = self.body.offset_to_point(range.start).row;
         self.images.retain(|i, _| *i < edited);
+        self.heads = None;
         self.body.remove(range.clone());
         self.body.insert(range.start, value);
         let count = self.body.lines_len();
@@ -341,13 +403,23 @@ impl Note {
         ResourceId::parse(&self.doc.as_ref()?.summary.id)
     }
 
-    /// Whether the last words are not kept yet.
+    /// Its first line says what it is called.
+    pub(super) fn begins_with_name(&self) -> bool {
+        let first = self.doc.as_ref().map(|d| d.body.slice_line(0));
+        first.is_some_and(|line| {
+            line.chars()
+                .take(3)
+                .eq("# ".chars().chain(line.chars().nth(2)))
+        })
+    }
+
     /// Whether it is this one, as it was before.
     pub(crate) fn is_older(&self, than: &NoteSummary) -> bool {
         let d = self.doc.as_ref().map(|d| &d.summary);
         d.is_some_and(|d| d.id == than.id && d.revision != than.revision)
     }
 
+    /// Whether the last words are not kept yet.
     pub(crate) fn owes(&self) -> bool {
         self.saving.is_some() || self.doc.as_ref().is_some_and(|d| d.dirty)
     }
@@ -437,6 +509,7 @@ impl Note {
         if from < d.body.len() || from < words.len() {
             d.put(from..d.body.len(), &words[from..]);
             d.dirty = false;
+            d.list.remeasure();
         }
     }
 
@@ -513,6 +586,7 @@ impl Note {
                 created_at: String::new(),
                 modified_at: String::new(),
                 path: String::new(),
+                glance: Default::default(),
             },
             markdown: String::new(),
         }));
@@ -712,6 +786,7 @@ pub(crate) trait Keeps: Desk {
             || start.trim_end() == "---"
             || words::rule(&start)
             || self.lone_page(&start).is_some()
+            || belongs::lone_task(&start).is_some()
     }
 
     /// A line that is nothing but a page.

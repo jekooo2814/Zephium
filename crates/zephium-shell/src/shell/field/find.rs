@@ -73,13 +73,21 @@ impl Shell {
             Some(source) => source.field_target(words),
             None => zephium_core::navigation::classify(words),
         }?;
+        use zephium_search::form::Grow;
+        // All images of a thing stand beside what else was found of it.
+        let wants = zephium_search::wants(words).filter(|_| self.maps_enabled());
+        let (sign, name) = match wants {
+            Some(Grow::Images) => (Sign::Picture, "Search images"),
+            Some(_) => (Sign::Video, "Search videos"),
+            None => (Sign::Search, "Search the web"),
+        };
         Some(Row {
             pick: Pick::Search {
                 url: url.into(),
                 words: words.to_owned(),
             },
-            lead: Lead::Sign(Sign::Search),
-            name: "Search the web".into(),
+            lead: Lead::Sign(sign),
+            name: name.into(),
             detail: words.to_owned().into(),
             tag: None,
         })
@@ -196,6 +204,8 @@ impl Shell {
             let Action::Address(url) = suggestion.action else {
                 continue;
             };
+            // Return opens what one uses there, and searches a name.
+            let used = zephium_search::used_for(&url).is_some();
             let url = url.to_string();
             let Some(address) = pages::address(&url) else {
                 continue;
@@ -210,12 +220,13 @@ impl Shell {
                 && !rows
                     .iter()
                     .any(|r| matches!(&r.pick, Pick::Go(other) if other == &url));
-            let first = i == 0
+            let leads = i == 0
                 && (keep
                     || rows
                         .first()
                         .is_none_or(|r| matches!(r.pick, Pick::Search { .. })));
-            if !first
+            let first = leads && used;
+            if !leads
                 && !keep
                 && rows.iter().any(|r| {
                     r.address().is_some_and(|p| {
@@ -234,6 +245,8 @@ impl Shell {
             };
             if first {
                 rows.insert(0, row);
+            } else if leads {
+                rows.insert(1.min(rows.len()), row);
             } else {
                 rows.push(row);
             }

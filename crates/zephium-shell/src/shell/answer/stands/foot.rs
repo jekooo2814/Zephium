@@ -61,7 +61,6 @@ impl AnswerLayer {
             _ => None,
         };
         card.shelf.over = self.at == Some(at) || cite.is_some() && self.hover == cite;
-        self.reads.went.insert(key);
         let name = format!("{}, {}", card.title, card.whose.name);
         let el = self.opens(at, name, go, sight, trace, cx).child(card);
         let part = self.came(("leaf", key));
@@ -111,6 +110,14 @@ impl AnswerLayer {
                         }
                     })
             })
+    }
+
+    /// Whether something stands at the end of it: how it went on from here,
+    /// how it ended, or the way on.
+    pub(super) fn has_foot(&self, on: On, live: bool) -> bool {
+        let state = self.question.as_ref().and_then(|q| self.state(q, on.sight));
+        let done = on.doc.next.is_none() || on.doc.said.is_some();
+        self.followed.is_some() || live && (state.is_some() || done)
     }
 
     pub(super) fn foot_of(
@@ -164,7 +171,11 @@ impl AnswerLayer {
         }
         let way = self.way_open(on, cx);
         div()
-            .pt(s.at(if lined { NEAR } else { APART }))
+            .pt(s.at(match lined {
+                _ if on.apart => 0.,
+                true => NEAR,
+                false => APART,
+            }))
             .flex()
             .flex_col()
             .children(rests)
@@ -184,7 +195,7 @@ impl AnswerLayer {
     fn rests(&mut self, on: On, cx: &mut Context<Self>) -> Option<Div> {
         let layout = on.doc.stands.as_deref()?;
         // It looks finished under this, and is not before the last value.
-        if layout.open {
+        if layout.open || on.way {
             return None;
         }
         let plan = self.plan_of(on.doc);
@@ -262,8 +273,8 @@ impl AnswerLayer {
                 return ROW;
             }
             (None, Some(_)) => match &on.doc.said {
-                Some(words) => said(words) + ROW,
-                None => ROW,
+                Some(words) => said(words),
+                None => return 0.,
             },
             (None, None) => {
                 let asks = Self::asks_back(on)
@@ -299,22 +310,24 @@ impl AnswerLayer {
         edge_layer(corner, look.edge(Relief::Raised, Reach::Control))
     }
 
-    /// The one who answered: what it does while more comes, and then the way
-    /// on: a question, what it would do next, and how it came to this.
+    /// The one who answered, with the way on: a question, what it would do
+    /// next, and how it came to this. While it goes through the answer again,
+    /// what they said to it stands here.
     fn own(&mut self, on: On, lined: bool, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let (s, look, doc) = (on.sight.scale, on.sight.look, on.doc);
         let state = self.question.as_ref().and_then(|q| self.state(q, on.sight));
         if let Some(state) = state {
             return div().flex().items_center().child(state);
         }
+        if doc.next.is_some() && doc.said.is_none() {
+            return div();
+        }
         let card = self.own_card(on);
         let card = match &doc.next {
-            Some(step) => {
-                let said = doc.said.clone().map(|said| {
-                    let words = look::words(said, text::reading(), ASKS, look.ink.primary, s);
-                    words.px(s.of(space::s8())).py(s.at(5.))
-                });
-                card.children(said).child(self.doing(step.clone(), on))
+            Some(_) => {
+                let said = doc.said.clone().unwrap_or_default();
+                let words = look::words(said, text::reading(), ASKS, look.ink.primary, s);
+                card.child(words.px(s.of(space::s8())).py(s.at(5.)))
             }
             None => {
                 let (field, acts) = self.asking(doc, on.sight, window, cx);
@@ -437,16 +450,6 @@ impl AnswerLayer {
             .child(small(state, s.of(size::control_s())))
     }
 
-    pub(super) fn doing(&self, step: SharedString, on: On) -> Div {
-        let (s, look) = (on.sight.scale, on.sight.look);
-        div()
-            .flex()
-            .items_center()
-            .gap(s.of(space::s8()))
-            .child(self.face(State::Reads, on))
-            .child(look::words(step, text::reading(), 2, look.ink.secondary, s))
-    }
-
     /// What it could do next, each a line that is pressed.
     fn nexts(&self, on: On, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let (s, look, card) = (on.sight.scale, on.sight.look, on.doc.card);
@@ -492,6 +495,10 @@ impl AnswerLayer {
 
     /// Whether there is something to tell of how it came to this.
     fn has_way(&self, doc: &AnswerView) -> bool {
+        // It stands beside the answer.
+        if self.free && self.question.is_some() {
+            return false;
+        }
         let hits = self.question.as_ref().map(|q| q.hits.is_empty());
         hits.is_some_and(|none| !none || doc.pages() > 0)
     }

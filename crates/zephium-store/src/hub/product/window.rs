@@ -87,6 +87,12 @@ pub enum CanvasEdit {
     TypedNote(ResourceId, String),
     /// A note an agent put there, originating from that agent's card.
     NoteBy(CardId, String),
+    /// One agent goes on where another stopped: what lies here because of the
+    /// first is the second's from now on.
+    GoesOn {
+        from: CardId,
+        to: CardId,
+    },
     Reorder {
         workspace: WorkspaceId,
         to: usize,
@@ -423,6 +429,34 @@ impl Edit<'_> {
             "DELETE FROM canvas_undo WHERE workspace=?1 AND revision=?2",
             params![key, revision],
         )?;
+        Ok(())
+    }
+
+    /// Some of what went together, or of what is left of it.
+    fn bring_some_back(&mut self, w: WorkspaceId, ids: &[CardId]) -> Result<()> {
+        let steps: Vec<(Revision, String)> = self
+            .db
+            .prepare_cached(
+                "SELECT revision,step FROM canvas_undo
+                 WHERE workspace=?1 AND step ->> '$.Removed' IS NOT NULL ORDER BY revision DESC",
+            )?
+            .query_map([w.to_string()], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<_>>()?;
+        let mut wanted = ids.to_vec();
+        for (revision, step) in steps {
+            let Step::Removed(mut left) = decode(&step)? else {
+                continue;
+            };
+            let back: Vec<_> = left.extract_if(.., |id| wanted.contains(id)).collect();
+            if back.is_empty() {
+                continue;
+            }
+            wanted.retain(|id| !back.contains(id));
+            for id in back {
+                self.apply(Intent::UndoRemove(id))?;
+            }
+            rewrite(self.db, w, revision, left)?;
+        }
         Ok(())
     }
 
@@ -852,8 +886,13 @@ impl Edit<'_> {
             CanvasEdit::TakeIn(cards, name) => self.take_in(w, cards, name),
             CanvasEdit::Undo => self.undo(w, None),
             CanvasEdit::BringBack(ids) => {
-                let step = json(&Step::Removed(ids))?;
-                self.undo(w, Some(step))
+                let step = json(&Step::Removed(ids.clone()))?;
+                let whole = contains(db, "SELECT 1 FROM canvas_undo WHERE step=?1", &step)?;
+                if whole {
+                    return self.undo(w, Some(step));
+                }
+                limit(ids.len() <= MAX_SELECTION)?;
+                self.bring_some_back(w, &ids)
             }
             CanvasEdit::Leave => self.leave(w),
             CanvasEdit::Enter { sidebar, leaving } => {
@@ -941,6 +980,28 @@ impl Edit<'_> {
             CanvasEdit::TypedNote(id, text) => self.note(w, Some(id), text, None, Origin::Field),
             CanvasEdit::Note { note, text } => self.note(w, note, text, None, Origin::Field),
             CanvasEdit::NoteBy(agent, text) => self.note(w, None, text, None, Origin::Agent(agent)),
+            CanvasEdit::GoesOn { from, to } => {
+                for card in [from, to] {
+                    let card = canvas::card(self.db, w, card)?;
+                    require(card.is_some_and(|c| matches!(c.kind, CardKind::AgentSession(_))))?;
+                }
+                let made: Vec<CardId> = self
+                    .db
+                    .prepare(
+                        "UPDATE cards SET origin=?1 WHERE origin=?2 AND id IN
+                        (SELECT card FROM placements WHERE workspace=?3) RETURNING id",
+                    )?
+                    .query_map(
+                        params![
+                            json(&Origin::Agent(to))?,
+                            json(&Origin::Agent(from))?,
+                            w.to_string()
+                        ],
+                        |r| parse(r.get(0)?),
+                    )?
+                    .collect::<rusqlite::Result<_>>()?;
+                made.into_iter().try_for_each(|card| self.refresh(card))
+            }
             // A search may have changed since it was seen: that it found more
             // is no reason to take the two apart again.
             CanvasEdit::Compare([from, to], on) => {
@@ -1101,12 +1162,7 @@ impl Edit<'_> {
         } else {
             title
         };
-        let lines = body
-            .lines()
-            .filter(|line| !line.trim().is_empty())
-            .take(7)
-            .count();
-        let height = 56 + lines.saturating_sub(1) as u16 * 22;
+        let (_, height) = zephium_core::product::note_size(&body);
         let node = |kind: &str, content, text| DocumentNode {
             kind: kind.into(),
             content,

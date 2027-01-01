@@ -31,7 +31,6 @@ pub(super) mod read;
 pub(in crate::shell) mod road;
 mod run;
 mod sheet;
-mod small;
 mod stands;
 mod work;
 mod world;
@@ -39,10 +38,14 @@ mod written;
 
 pub use layer::AnswerLayer;
 pub(in crate::shell) use layer::TURN;
+pub(in crate::shell) use parts::{ground, photograph};
 pub use read::{short, shown};
+#[cfg(all(debug_assertions, feature = "check-app"))]
+pub(in crate::shell) use run::READS;
 pub use run::{Now, Remedy, RunIntent, RunView, Running};
-pub(in crate::shell) use stands::comes::{belongs, subjects, Seats};
+pub(in crate::shell) use stands::comes::{belongs, subjects};
 pub(in crate::shell) use stands::stands_as;
+pub(in crate::shell) use stands::way::Seats;
 pub use world::{Listing, Twofold};
 pub(in crate::shell) use written::{told_parts, Stretch};
 
@@ -213,41 +216,6 @@ impl Block {
 }
 
 impl AnswerView {
-    /// Whether there is something in it to look at, and not only to read.
-    pub(in crate::shell) fn has_to_be_seen(&self) -> bool {
-        use zephium_host::cards::runs::{Section as S, Stands};
-        let stands = self.stands.as_ref().is_some_and(|l| match &l.stands {
-            Stands::Choice { .. } | Stands::Days { .. } | Stands::Idea { .. } => true,
-            Stands::Work { shows, .. } => !shows.is_empty(),
-            Stands::Note { parts, .. } | Stands::Parts(parts) => {
-                parts.iter().any(|part| part.picture > 0)
-            }
-            _ => false,
-        });
-        let seen = |block: &Block| match &block.part {
-            Part::Text { .. }
-            | Part::Excerpt { .. }
-            | Part::Control { .. }
-            | Part::Letter { .. } => false,
-            Part::Written(words) => !matches!(
-                words,
-                S::Title { .. }
-                    | S::Heading { .. }
-                    | S::Text { .. }
-                    | S::List { .. }
-                    | S::Turned { .. }
-                    | S::Waits { .. }
-                    | S::Parts { .. }
-                    | S::Quote { .. }
-                    | S::Code { .. }
-                    | S::Note { .. }
-                    | S::Next { .. }
-            ),
-            _ => true,
-        };
-        stands || self.blocks.iter().any(seen)
-    }
-
     /// Whether it asks them something at its end.
     pub(in crate::shell) fn asks_back(&self) -> bool {
         self.stands.as_ref().is_some_and(|s| s.asks.is_some())
@@ -399,7 +367,7 @@ pub enum AnswerIntent {
     OpenSource(CardId),
     /// The finished answer came before the person.
     Seen,
-    /// What they said to what it asked while it works.
+    /// What they said to what it asked, or what it is to go by instead.
     Said(String),
     /// Show everything a search found.
     Search(CardId),
@@ -466,6 +434,8 @@ pub struct Hit {
     pub icon: Option<Arc<RenderImage>>,
     /// What it looks like, where it is open on the canvas.
     pub picture: Option<Arc<RenderImage>>,
+    /// That is the page at the line that was taken from it.
+    pub at_line: bool,
     pub fate: Fate,
 }
 
@@ -476,22 +446,13 @@ impl Hit {
     }
 }
 
-#[derive(Clone)]
-pub struct Early {
-    pub words: SharedString,
-    pub url: String,
-    pub title: SharedString,
-}
-
 /// What was asked, and the lines of work that came out of it.
 pub struct QuestionCard {
     pub hits: Vec<Hit>,
-    /// What a page says outright, while it is still made sure of.
-    pub early: Option<Early>,
-    /// Which way it leans so far, and why.
-    pub leans: Option<SharedString>,
-    /// What it asks them while it goes on.
-    pub asks: Option<SharedString>,
+    /// What it asks them before it begins.
+    pub asks: Option<zephium_host::cards::runs::Asks>,
+    /// What they said to that.
+    pub given: Option<SharedString>,
     /// What is looked for, each in a search of its own.
     pub threads: Vec<SharedString>,
     /// Pages the run opened on the canvas, by their addresses.

@@ -47,7 +47,7 @@ impl Settings {
                 }
                 SpeakAnswers | CurrencyRates | Suggestions | History | Updates | Outside
                 | Agents | Work | Screenshots | Notes | Tasks | Time | Track | Breaks | Pip
-                | KeepPasswords => {
+                | KeepPasswords | PageWords => {
                     values.insert(key, PreferenceValue::Switch(false));
                 }
                 OwnSetup | AgentRules | AnswerModel | Thinking | FirstStart | Startup
@@ -150,6 +150,10 @@ impl Settings {
             engine.page_languages(profile, language, self.enabled(Preference::Spelling));
         }
     }
+    /// Whether pages are found by what stands on them.
+    pub fn remembers_words(&self) -> bool {
+        self.enabled(Preference::PageWords)
+    }
     pub fn zoom(&self) -> u16 {
         match self.value(Preference::Zoom) {
             PreferenceValue::Number(n) => n,
@@ -211,13 +215,42 @@ fn imported_display(
     }
 }
 
+/// Only the look, before the profile opens. Leave migrations to the owner.
+#[cfg(windows)]
+pub(crate) fn opening(
+    store: &SqliteStore,
+    profile: zephium_core::ids::ProfileId,
+    prefix: &str,
+) -> Settings {
+    let imported = if prefix.is_empty() {
+        BTreeMap::new()
+    } else {
+        imported_display(store, profile).unwrap_or_default()
+    };
+    let keys = [Preference::Styles, Preference::Appearance];
+    Settings {
+        values: read_specs(store, prefix, &imported, keys.map(Preference::spec))
+            .unwrap_or_default(),
+        ..Settings::default()
+    }
+}
+
 fn read_values(
     store: &SqliteStore,
     prefix: &str,
     imported: &BTreeMap<Preference, PreferenceValue>,
 ) -> Result<BTreeMap<Preference, PreferenceValue>> {
+    read_specs(store, prefix, imported, SETTINGS)
+}
+
+fn read_specs(
+    store: &SqliteStore,
+    prefix: &str,
+    imported: &BTreeMap<Preference, PreferenceValue>,
+    specs: impl IntoIterator<Item = &'static SettingSpec>,
+) -> Result<BTreeMap<Preference, PreferenceValue>> {
     let mut values = BTreeMap::new();
-    for spec in SETTINGS {
+    for spec in specs {
         if !spec.available {
             continue;
         }
@@ -492,6 +525,26 @@ pub(crate) fn load_scoped(
         }),
         keys,
     ))
+}
+
+#[cfg(windows)]
+#[test]
+fn opening_look_reads_only_the_selected_profiles_display_settings() {
+    let store = SqliteStore::in_memory().unwrap();
+    let id = zephium_core::ids::ProfileId::generate();
+    let prefix = format!("{id}.");
+    assert!(store.set_app_setting("appearance".into(), "dark".into()));
+    assert!(store.set_app_setting("ui.styles".into(), "{}".into()));
+    assert!(store.set_app_setting(format!("{prefix}appearance"), "light".into()));
+    let sidebar = Preference::Sidebar.spec().name;
+    assert!(store.set_app_setting(format!("{prefix}{sidebar}"), "hidden".into()));
+    assert!(store.flush());
+    let look = opening(&store, id, &prefix);
+    assert_eq!(look.values.len(), 1);
+    assert!(matches!(
+        look.value(Preference::Appearance),
+        PreferenceValue::Text(value) if value == "light"
+    ));
 }
 
 #[test]

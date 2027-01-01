@@ -1,6 +1,7 @@
 //! The passwords a person keeps: where they see and remove them, and how one
 //! gets into a page. What is secret stays in the host until it is needed, and
 //! is shown only after the system has said who is here.
+mod beside;
 mod files;
 mod list;
 use super::everyday::Run;
@@ -39,6 +40,7 @@ impl gpui::Global for Copied {}
 pub(in crate::shell) struct State {
     pub(super) files: files::Files,
     list: Option<list::List>,
+    beside: beside::Stands,
     generation: u64,
     /// The one in sight, until its time is over.
     shown: Option<(u64, Secret, gpui::Task<()>)>,
@@ -53,7 +55,12 @@ impl State {
         self.shown = None;
         self.files = Default::default();
         self.list = None;
+        self.beside = Default::default();
         self.generation += 1;
+    }
+    /// The system asks who is here. The card waits for the answer.
+    pub(in crate::shell) fn asks(&self) -> bool {
+        self.proving
     }
 }
 
@@ -132,10 +139,9 @@ impl Shell {
                 "Offer to save passwords",
                 offers,
                 if offers {
-                    "Zephium asks once, after a sign-in that worked. It fills one in only when \
-                     you ask."
+                    "Asks once after you sign in. Fills only when you choose."
                 } else {
-                    "Nothing new is saved. What is here can still be filled in."
+                    "Nothing new is saved. Saved passwords can still be filled."
                 },
                 cx,
             ),
@@ -154,14 +160,14 @@ impl Shell {
         let count = view.logins.len();
         if count == 0 {
             let (name, about) = if view.lock == Lock::Unread {
-                ("Opening them…", "")
+                ("Loading…", "")
             } else {
                 (
                     "None yet",
                     if offers {
                         "Sign in to a site, and Zephium offers to save the password."
                     } else {
-                        "Bring passwords from a file or turn on offers to save them."
+                        "Import a file or turn on saving."
                     },
                 )
             };
@@ -227,7 +233,7 @@ impl Shell {
                     }))
             });
             let never = SettingRow::new("passwords-never", "Never saved for")
-                .about("Take a site away, and Zephium offers to save its password again.")
+                .about("Remove a site to be asked again.")
                 .under(div().flex().flex_wrap().gap(space::s6()).children(chips));
             rows.push((
                 "never asked passwords sites".into(),
@@ -240,8 +246,8 @@ impl Shell {
     fn lost_row(&self, cx: &Context<Self>) -> Row {
         let row = SettingRow::new("passwords-lost", "Your passwords can’t be opened")
             .about(
-                "The key to them is not on this computer, which happens when only Zephium’s \
-                 files were copied here. Nothing was changed.",
+                "Their key isn’t on this computer, as when only Zephium’s files were copied \
+                 here. Nothing was changed.",
             )
             .control(
                 Button::new("passwords-forget", "Remove them all")
@@ -287,12 +293,9 @@ impl Shell {
         if !login.name.is_empty() {
             let name = login.name.clone();
             copy.push(
-                MenuItem::new(("password-name", n), "Copy name")
+                MenuItem::new(("password-name", n), "Copy username")
                     .sign(Sign::Copy)
-                    .on_press(act(cx, move |this, _, cx| {
-                        cx.write_to_clipboard(ClipboardItem::new_string(name.clone()));
-                        this.say(Sign::Copy, "Name copied", None, cx);
-                    })),
+                    .on_press(act(cx, move |this, _, cx| this.copy_name(name.clone(), cx))),
             );
         }
         let remove = MenuItem::new(("password-remove", n), "Remove")
@@ -425,7 +428,7 @@ impl Shell {
     }
     fn show_secret(&mut self, id: u64, secret: Secret, cx: &mut Context<Self>) {
         // The place may have been left while the system asked.
-        if self.places.open != Some(Panel::Settings) {
+        if self.places.open != Some(Panel::Settings) && !self.in_sight(Panel::Passwords) {
             return;
         }
         let hides = cx.spawn(async move |this, cx| {

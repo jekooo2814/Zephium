@@ -8,6 +8,7 @@ mod glance;
 mod local;
 pub(super) mod models;
 mod quick;
+mod room;
 mod sites;
 
 use std::collections::VecDeque;
@@ -20,6 +21,7 @@ use gpui::{
 use gpui_component::input::{InputEvent, InputState};
 use zephium_core::product::{FieldPlace, MAX_FIELD_DRAFTS};
 use zephium_ui::movement::{Opening, Spring};
+use zephium_ui::parts::field::under::Glances;
 use zephium_ui::parts::Lead;
 use zephium_ui::sign::Sign;
 use zephium_ui::tokens::motion;
@@ -71,6 +73,8 @@ pub enum Pick {
     Record,
     Talk,
     Agent(String),
+    /// Something is handed to an agent that works on files.
+    Hand(super::sessions::Handed),
 }
 
 /// One thing Return or a press does.
@@ -159,6 +163,8 @@ pub struct FieldState {
     pub(super) attached: Vec<CardId>,
     /// The place at a glance that the keys or the pointer are on.
     glance: Option<usize>,
+    /// How many of them had room.
+    glances: std::cell::Cell<usize>,
     /// Holds everything in the field, its menus too.
     within: FocusHandle,
     /// Where the words in the input were typed.
@@ -215,6 +221,7 @@ impl FieldState {
             models,
             attached: Vec::new(),
             glance: None,
+            glances: std::cell::Cell::new(Glances::MANY),
             within: cx.focus_handle(),
             at: None,
             drafts: VecDeque::new(),
@@ -659,7 +666,7 @@ impl Shell {
         let plain = !(key.modifiers.platform || key.modifiers.control || key.modifiers.alt);
         if plain
             && let Some(text) = &key.key_char
-            && self.session_answers(text, cx)
+            && self.session_answers(text, window, cx)
         {
             return true;
         }
@@ -749,6 +756,20 @@ impl Shell {
         }
         if everywhere && !self.store.link.private {
             self.local_choices(words, here, &mut rows, cx);
+        }
+        if everywhere && let Some(handed) = self.hands_on(words) {
+            let (maker, who) = super::sessions::known(&handed.to);
+            let row = Row {
+                lead: Lead::Maker(maker),
+                name: match handed.this {
+                    true => format!("Give this to {who}").into(),
+                    false => format!("Start {who}").into(),
+                },
+                detail: handed.words.clone().into(),
+                tag: None,
+                pick: Pick::Hand(handed),
+            };
+            rows.insert(0, row);
         }
         self.field.rows = rows;
         self.field.highlight = 0;
@@ -1134,7 +1155,7 @@ impl Shell {
                     self.field.attached = self.comes_along();
                 }
                 let about = self.attached();
-                self.begin_agent(words, None, (about, true), window, cx)
+                self.begin_agent(words, None, (about, true, false), window, cx)
             }
             (Pick::Beside(id), _) => {
                 self.search.update(cx, |l, cx| l.compare(id, cx));
@@ -1170,6 +1191,7 @@ impl Shell {
                 self.flow_intent(super::flow::FlowIntent::Run(id), cx);
             }
             (Pick::Talk, _) => self.open_talk(window, cx),
+            (Pick::Hand(handed), _) => self.give_over(handed, window, cx),
             (Pick::Calendar, _) => self.open_calendar(false, window, cx),
             (Pick::Morning, _) => {
                 self.new_field(window, cx);

@@ -257,6 +257,8 @@ impl Shell {
             open,
             beside: px(0.),
             corners: (None, None),
+            right_control: None,
+            ends: None,
             over: None,
             piece: None,
         };

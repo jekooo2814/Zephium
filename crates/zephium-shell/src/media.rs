@@ -91,7 +91,8 @@ const WINDOW_PIXELS: usize = 64 << 20;
 pub(crate) const PICTURE_BYTES: usize = WINDOW_PIXELS / 4;
 const SMALL_BYTES: usize = 12 << 20;
 const PAGE_BYTES: usize = 4 << 20;
-const CARD_BYTES: usize = WINDOW_PIXELS - 2 * PICTURE_BYTES - SMALL_BYTES - PAGE_BYTES;
+const LINE_BYTES: usize = 6 << 20;
+const CARD_BYTES: usize = WINDOW_PIXELS - 2 * PICTURE_BYTES - SMALL_BYTES - PAGE_BYTES - LINE_BYTES;
 pub(crate) const PREVIEW: u32 = 160;
 type Pictures<K, V> = Cache<K, V, PICTURE_BYTES>;
 
@@ -170,6 +171,69 @@ pub fn snapshot(bytes: &[u8]) -> Option<Snapshot> {
     two_sizes(bytes, 960, 336)
 }
 
+/// So much of a page's width is seen around a line at least, and so much
+/// higher than wide what is seen of it is.
+const AROUND: f32 = 0.5;
+const SHAPE: f32 = 0.66;
+/// As wide as it is ever drawn.
+const AT_LINE: u32 = 760;
+
+/// What to show of a page as large as `size`, so that the line at `place`
+/// stands in the middle of it: left, top, width and height.
+fn around_line((wide, high): (u32, u32), place: [u32; 6]) -> [u32; 4] {
+    let [seen, _, left, top, right, bottom] = place.map(|n| n as f32);
+    let by = wide as f32 / seen.max(1.);
+    let (wide, high) = (wide as f32, high as f32);
+    // One that runs further is seen from its first word.
+    let long = (right.min(seen) - left) * by;
+    let across = (long * 1.16).clamp(wide * AROUND, wide).min(high / SHAPE);
+    let down = across * SHAPE;
+    let left = match long > across {
+        true => left * by - across * 0.06,
+        false => (left * by + long / 2.) - across / 2.,
+    };
+    let middle = (top + bottom) / 2. * by;
+    [
+        left.clamp(0., wide - across),
+        (middle - down / 2.).clamp(0., (high - down).max(0.)),
+        across,
+        down.min(high),
+    ]
+    .map(|n| n as u32)
+}
+
+/// A page at the line that was taken from it.
+pub fn at_line(bytes: &[u8], place: [u32; 6]) -> Option<RenderImage> {
+    let page = pixels(bytes, u32::MAX)?;
+    if blank(&page) {
+        return None;
+    }
+    let [left, top, wide, high] = around_line(page.dimensions(), place);
+    let part = image::imageops::crop_imm(&page, left, top, wide.max(1), high.max(1)).to_image();
+    let part = match wide > AT_LINE {
+        true => image::imageops::thumbnail(&part, AT_LINE, (high * AT_LINE / wide).max(1)),
+        false => part,
+    };
+    Some(render(part))
+}
+
+#[test]
+fn a_line_stands_in_the_middle_of_what_is_shown_of_its_page() {
+    // Twice as many points as the page is wide, as on most screens here.
+    let size = (2560, 1720);
+    let [left, top, wide, high] = around_line(size, [1280, 860, 100, 400, 500, 424]);
+    assert_eq!((wide, high), (1280, 844));
+    assert_eq!(left, 0);
+    assert!((top + high / 2).abs_diff(824) < 2);
+    // Near an edge of the page nothing beyond it is shown.
+    let [left, top, wide, high] = around_line(size, [1280, 860, 1100, 830, 1270, 856]);
+    assert_eq!(left + wide, 2560);
+    assert!((top + high).abs_diff(1720) < 2);
+    // A line that runs all across is seen whole.
+    let [left, _, wide, _] = around_line(size, [1280, 860, 20, 400, 1260, 424]);
+    assert_eq!((left, wide), (0, 2560));
+}
+
 /// The same of a capture just taken, unless the page had drawn nothing yet.
 pub fn page_snapshot(bytes: &[u8]) -> Option<Snapshot> {
     let image = pixels(bytes, 960)?;
@@ -224,11 +288,17 @@ pub(crate) fn sized(image: RgbaImage, least: u32) -> Snapshot {
 
 #[derive(Default)]
 pub struct Media {
+    // A missing thumbnail provider must not cause another shell lookup on
+    // every visit. Forget failures with the picture on reload or replacement.
+    #[cfg(windows)]
+    cover_failures: Cache<CardId, u8, { 64 << 10 }>,
     pictures: Cache<CardId, (Arc<RenderImage>, u32), CARD_BYTES>,
     snapshots: Cache<CardId, Arc<RenderImage>, PAGE_BYTES>,
     small: Cache<CardId, Arc<RenderImage>, SMALL_BYTES>,
     icons: Cache<CardId, Arc<RenderImage>, { 2 << 20 }>,
     sites: Cache<String, Arc<RenderImage>, { 1 << 20 }>,
+    /// Pages at the line a run took from them, by their address.
+    lines: Cache<String, Arc<RenderImage>, LINE_BYTES>,
     /// Pages whose last picture shows them and not a question of their site.
     clear: std::collections::HashSet<CardId>,
 }
@@ -252,6 +322,17 @@ impl Media {
             .or_else(|| self.snapshots.get(&id))
             .or_else(|| self.small.get(&id))
             .cloned()
+    }
+
+    /// The page at the line that was taken from it, with that line marked.
+    pub fn at_line(&self, url: &str) -> Option<Arc<RenderImage>> {
+        self.lines.get(url).cloned()
+    }
+
+    pub fn set_at_line(&mut self, url: String, image: Arc<RenderImage>, cx: &mut App) {
+        let size = bytes(&image);
+        self.lines
+            .insert(url, image, size, |old| cx.drop_image(old, None));
     }
 
     #[cfg(all(debug_assertions, feature = "measure", feature = "check-app"))]
@@ -326,7 +407,24 @@ impl Media {
         }
     }
 
+    pub fn needs_cover(&self, id: CardId, side: u32) -> bool {
+        #[cfg(windows)]
+        if self.cover_failures.get(&id).copied().unwrap_or_default() >= 2 {
+            return false;
+        }
+        self.needs_picture(id, side)
+    }
+
+    #[cfg(windows)]
+    pub fn cover_failed(&mut self, id: CardId) {
+        let misses = self.cover_failures.get(&id).copied().unwrap_or_default();
+        self.cover_failures
+            .insert(id, misses.saturating_add(1), 0, |_| {});
+    }
+
     pub fn card_ready(&mut self, id: CardId, image: Snapshot, side: u32, cx: &mut App) {
+        #[cfg(windows)]
+        self.cover_failures.remove(&id);
         let size = bytes(&image.small);
         self.small
             .insert(id, image.small, size, |old| cx.drop_image(old, None));
@@ -378,6 +476,8 @@ impl Media {
             .insert(site, icon, size, |old| cx.drop_image(old, None));
     }
     pub fn forget(&mut self, id: CardId, cx: &mut App) {
+        #[cfg(windows)]
+        self.cover_failures.remove(&id);
         self.clear.remove(&id);
         if let Some((old, _)) = self.pictures.remove(&id) {
             cx.drop_image(old, None);
@@ -451,6 +551,36 @@ pub fn bundled_mark(site: &str) -> Option<RenderImage> {
         "translate.google.com" => mark!("translate.png"),
         "twitch.tv" => mark!("twitch.png"),
         "wolframalpha.com" => mark!("wolframalpha.png"),
+        "tv.apple.com" => small!("appletv.rgba"),
+        "max.com" | "hbomax.com" => small!("hbomax.rgba"),
+        "disneyplus.com" => small!("disneyplus.rgba"),
+        "netflix.com" => small!("netflix.rgba"),
+        "skyshowtime.com" => small!("skyshowtime.rgba"),
+        "paramountplus.com" => small!("paramountplus.rgba"),
+        "canalplus.com" => small!("canalplus.rgba"),
+        "play.google.com" => small!("google-play.rgba"),
+        "music.apple.com" => small!("apple-music.rgba"),
+        "deezer.com" => small!("deezer.rgba"),
+        "soundcloud.com" => small!("soundcloud.rgba"),
+        "bandcamp.com" => small!("bandcamp.rgba"),
+        "store.steampowered.com" => small!("steam.rgba"),
+        "playstation.com" => small!("playstation.rgba"),
+        "xbox.com" => small!("xbox.rgba"),
+        "gog.com" => small!("gog.rgba"),
+        "vimeo.com" => small!("vimeo.rgba"),
+        "rottentomatoes.com" => small!("rottentomatoes.rgba"),
+        "metacritic.com" => small!("metacritic.rgba"),
+        "filmweb.pl" => small!("filmweb.rgba"),
+        "goodreads.com" => small!("goodreads.rgba"),
+        "apps.microsoft.com" => small!("microsoft-store.rgba"),
+        "primevideo.com" => small!("primevideo.rgba"),
+        "imdb.com" => small!("imdb.rgba"),
+        "nintendo.com" => small!("nintendo.rgba"),
+        "tripadvisor.com" => small!("tripadvisor.rgba"),
+        "crunchyroll.com" => small!("crunchyroll.rgba"),
+        "letterboxd.com" => small!("letterboxd.rgba"),
+        "tidal.com" => small!("tidal.rgba"),
+        "businessinsider.com" => small!("businessinsider.rgba"),
         _ => return None,
     };
     decode(bytes, 96)
@@ -672,6 +802,24 @@ fn a_picture_of_a_page_that_had_drawn_nothing_is_not_taken() {
     assert!(taken(&page));
 }
 
+#[cfg(windows)]
+#[test]
+fn failed_pdf_covers_retry_once_across_sizes_without_blocking_other_cards() {
+    let mut media = Media::default();
+    let id = CardId::generate();
+    let other = CardId::generate();
+    let mut attempts = 0;
+    for side in [512, 768, 1024, 512, 768] {
+        if media.needs_cover(id, side) {
+            attempts += 1;
+            media.cover_failed(id);
+        }
+        assert!(media.needs_cover(other, side));
+        assert!(media.needs_picture(id, side));
+    }
+    assert_eq!(attempts, 2);
+}
+
 #[test]
 fn closing_and_reopening_cards_releases_images_and_evicts_oldest_first() {
     const LIMIT: usize = 64 * 1024;
@@ -711,4 +859,15 @@ fn what_is_held_stays_while_the_oldest_beside_it_goes() {
     assert!(cache.get(&0).is_some() && cache.get(&3).is_some() && gone == 1);
     cache.trim(|id| *id == 3, |()| gone += 1);
     assert!(cache.bytes <= 1000 && cache.get(&3).is_some() && gone == 2);
+}
+
+#[cfg(test)]
+impl Media {
+    /// A page that was seen, as it looked.
+    pub(crate) fn pretend_seen(&mut self, id: CardId, image: RenderImage) {
+        let image = Arc::new(image);
+        self.small
+            .insert_beside(id, image.clone(), bytes(&image), |_| true, drop);
+        self.clear.insert(id);
+    }
 }
