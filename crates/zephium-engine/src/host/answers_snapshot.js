@@ -363,7 +363,7 @@ function answerSnapshot(find, listed, sized, thumb, siteMark) {
     const line = detail && joined(parts(detail, 160), 160);
     const price = field(oneVisible(one, ".YK0p7d"), 48);
     const url = prop(one, "href");
-    if (!line || !price || !url) return;
+    if (!line || !price || !apply(test, /\p{Nd}/u, [price]) || !url) return;
     return {
       url, line, time: read(one, ".PtB31", 24), price,
       logo: attribute(select(detail, "img"), "src") || undefined,
