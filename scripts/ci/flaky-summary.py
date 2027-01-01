@@ -1,4 +1,4 @@
-"""List tests that failed and then passed on a retry, from a nextest JUnit report."""
+"""List failed tests and tests that passed on a retry, from a nextest JUnit report."""
 
 import os
 import sys
@@ -9,15 +9,26 @@ try:
 except FileNotFoundError:
     sys.exit(0)
 
-flaky = sorted(
-    f"{case.get('classname')} {case.get('name')}"
-    for case in root.iter("testcase")
-    if case.find("flakyFailure") is not None or case.find("flakyError") is not None
-)
+failed = []
+flaky = []
+for case in root.iter("testcase"):
+    name = f"{case.get('classname')} {case.get('name')}"
+    if case.find("failure") is not None or case.find("error") is not None:
+        failed.append(name)
+    elif case.find("flakyFailure") is not None or case.find("flakyError") is not None:
+        flaky.append(name)
+
+flaky.sort()
 for name in flaky:
     print(f"::warning title=Flaky test::{name} passed only on a retry")
 summary = os.environ.get("GITHUB_STEP_SUMMARY")
-if flaky and summary:
+if summary and (failed or flaky):
     with open(summary, "a", encoding="utf-8") as out:
-        out.write("### Tests that passed only on a retry\n\n")
-        out.writelines(f"- `{name}`\n" for name in flaky)
+        if failed:
+            out.write("### Failed tests\n\n")
+            out.writelines(f"- `{name}`\n" for name in sorted(failed))
+        if flaky:
+            if failed:
+                out.write("\n")
+            out.write("### Tests that passed only on a retry\n\n")
+            out.writelines(f"- `{name}`\n" for name in flaky)
