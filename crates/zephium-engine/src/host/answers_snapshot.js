@@ -529,11 +529,13 @@ function answerSnapshot(find, listed, sized, thumb, siteMark) {
     });
   });
   list(search, 'a.WlydOe[href],a[href]:has(.MgUUmf):has([role=heading]),g-section-with-header [data-attrid=top_stories] a[href]:has([role=heading]),[itemtype$="/NewsArticle"] a[href]:has([itemprop=headline])', 20, (a) => {
-    const mark = select(a, ".MgUUmf img"), image = select(a, ".gpjNTe img") || select(a, "img");
+    const publisher = ".CEMjEf,.MgUUmf,[itemprop=publisher]";
+    const picture = `img:not(:is(${publisher}) img)`;
+    const image = select(a, `.gpjNTe ${picture}`) || select(a, picture);
     add({
-      kind: "story", title: read(a, "[role=heading],h3,[itemprop=headline]", 512), publisher: read(a, ".CEMjEf,.MgUUmf,[itemprop=publisher]"),
+      kind: "story", title: read(a, "[role=heading],h3,[itemprop=headline]", 512), publisher: read(a, publisher),
       url: prop(a, "href"), published: read(a, "time,.OSrXXb", 80),
-      picture: image && image !== mark ? photo(image) : undefined,
+      picture: photo(image),
       text: read(a, ".UqSP2b,.GI74Re", 1024),
     });
   });
