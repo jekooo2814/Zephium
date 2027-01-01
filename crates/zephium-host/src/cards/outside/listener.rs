@@ -298,7 +298,11 @@ impl Local {
                 tokio::select! {
                     biased;
                     end=&mut changed=>end,
-                    _=self.listen()=>{
+                    _result=self.listen()=>{
+                        #[cfg(test)]
+                        if let Err(error) = _result {
+                            eprintln!("local listener failed: {:?}, OS error {:?}", error.kind(), error.raw_os_error());
+                        }
                         self.disconnect();
                         self.failed.store(true,Ordering::Release);
                         self.control.notify_access();
@@ -567,6 +571,11 @@ mod tests {
             // It still listens for sessions started here, and for nobody else:
             // one known from before is not let back, nor is a new one asked in.
             while local.issuer().is_none() || files.discovery().is_err() {
+                // failed() hides session-only failures when outside access is off.
+                assert!(
+                    !local.failed.load(Ordering::Acquire),
+                    "session listener failed"
+                );
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
             let key = ControlFiles::key(ClientKind::Mcp, "A “mcp”", &local.profile.id);
@@ -581,6 +590,7 @@ mod tests {
             // what that one may do.
             local.enable(true).await.unwrap();
             while !local.listening() {
+                assert!(!local.failed(), "listener failed to restart");
                 changes.changed().await.unwrap();
             }
             let [known] = local.grants().try_into().ok().unwrap();
