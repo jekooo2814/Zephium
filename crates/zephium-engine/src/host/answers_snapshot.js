@@ -43,14 +43,14 @@ function answerSnapshot(find, listed, sized, thumb, siteMark) {
   const instead = field(find("#fprsl"), 512) ||
     field(find('#topstuff [role="heading"] + a[href^="/search?"]'), 512);
   if (instead) add({ kind: "instead", words: instead });
-  const oneVisible = (root, selector) => {
+  const oneVisible = (root, selector, include = visible) => {
     if (!root) return;
     const nodes = apply(many, root, [selector]);
     let only;
     for (let i = 0; i <= 8; i++) {
       const node = apply(item, nodes, [i]);
       if (!node) return only;
-      if (!visible(node)) continue;
+      if (!include(node)) continue;
       if (only) return;
       only = node;
     }
@@ -215,7 +215,7 @@ function answerSnapshot(find, listed, sized, thumb, siteMark) {
     const box = within(quoted, ".EyBRub,[id^=knowledge-finance],[id^=crypto-updatable]") || quoted;
     // The change is drawn for the eye and said to a voice in other words.
     const drawn = (selector) => {
-      const part = select(box, selector);
+      const part = oneVisible(box, selector, (node) => !within(node, unseen));
       return (part && words(part, 32, null, unseen)) || undefined;
     };
     const price = read(quoted, "[jsname=L3mUVe],.pclqee", 32);
