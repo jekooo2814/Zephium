@@ -102,7 +102,8 @@ function answerSnapshot(find, listed, sized, thumb, siteMark) {
         blows++;
         hour.wind = wind[1];
         // Unturned its arrow points to the east.
-        const turned = apply(test, /rotate\((-?\d{1,4})deg\)/, [attribute(select(blow, "img"), "style") || ""]);
+        const arrow = select(blow, `img:not(${unseen}, :is(${unseen}) *)`);
+        const turned = apply(test, /rotate\((-?\d{1,4})deg\)/, [attribute(arrow, "style") || ""]);
         if (turned) hour.turned = turned[1];
       }
       hours[hours.length] = hour;
