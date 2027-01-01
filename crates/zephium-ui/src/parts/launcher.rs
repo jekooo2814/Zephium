@@ -1,34 +1,41 @@
 //! What the launcher over other apps is made of: the line one types in and,
-//! apart from it, the piece that shows what the words lead to. On that piece
-//! one thing always stands large, and the others are rows below it.
+//! apart from it, the piece that shows what the words lead to. The piece is as
+//! high as what it holds.
 
+mod beside;
+mod days;
 mod face;
+mod figure;
 mod keys;
 mod piece;
 mod rest;
 mod row;
-mod stage;
+mod says;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    div, AnyElement, App, Div, Entity, InteractiveElement, IntoElement, MouseButton, ParentElement,
-    Pixels, RenderOnce, Role, SharedString, StatefulInteractiveElement as _, Styled, Window,
+    canvas, div, fill, point, px, AnyElement, App, Bounds, Div, Entity, InteractiveElement,
+    IntoElement, MouseButton, ParentElement, Pixels, RenderOnce, Role, SharedString,
+    StatefulInteractiveElement as _, Styled, Window,
 };
 use gpui_component::input::{Input, InputState};
 
 use crate::material::{edge_layer, Reach, Relief};
 use crate::parts::{Handler, Typed};
 use crate::sign::{Glyph, Sign};
-use crate::tokens::{radius, size, space, text, ActiveLook, Depth};
+use crate::tokens::{radius, size, space, text, ActiveLook};
 
+pub use beside::{nothing, page, page_height, rows, Beside};
+pub use days::Days;
 pub use face::{icon, Face};
+pub use figure::Figure;
 pub use keys::KeyCaps;
 pub use piece::PieceLook;
 pub use rest::{Apps, Place};
 pub use row::{Choice, Row};
-pub use stage::{buttons, Days, Do, Stage};
+pub use says::{buttons, Do, Says};
 
-/// How large the launcher is without the room for its shadow.
+/// The most the launcher takes, without the room for its shadow.
 pub fn whole() -> gpui::Size<Pixels> {
     gpui::size(
         size::launcher(),
@@ -47,27 +54,89 @@ pub fn corners() -> (Pixels, Pixels) {
     (size::launcher_line() / 2., radius::launcher())
 }
 
-/// The corners of what lies at the edge of the piece.
+/// The corners of what lies at the edge of the piece: they share its centres.
 pub fn inner() -> Pixels {
-    radius::inner(radius::launcher(), size::launcher_edge())
+    radius::inner(radius::launcher(), size::launcher_in())
+}
+
+/// Where the line and the piece below it lie in their window, and how round
+/// they are. The piece is as high as what it holds. Whatever lies under them,
+/// the system's material or a ground of its own, takes its form from here.
+pub fn outlines(high: Pixels) -> [(Bounds<Pixels>, Pixels); 2] {
+    let (sides, above, _) = size::launcher_air();
+    let (line_round, round) = corners();
+    let line = size::launcher_line();
+    let of = |down, high| {
+        Bounds::new(
+            point(sides, above + down),
+            gpui::size(size::launcher(), high),
+        )
+    };
+    [
+        (of(px(0.), line), line_round),
+        (of(line + size::launcher_gap(), high), round),
+    ]
+}
+
+/// The window can be narrower than the usual sheet.
+#[cfg(windows)]
+pub fn window_outlines(high: Pixels, wide: Pixels) -> [(Bounds<Pixels>, Pixels); 2] {
+    outlines(high).map(|(mut bounds, round)| {
+        let room = (wide - bounds.left() * 2.).max(px(0.));
+        bounds.size.width = bounds.size.width.min(room);
+        let radius = round.min(bounds.size.width.min(bounds.size.height) / 2.);
+        (bounds, radius.max(px(0.)))
+    })
+}
+
+/// What both pieces cast, and then the ground of each: the system's own
+/// material, with nothing of the shadow under it. A piece's shadow never falls
+/// on the other one.
+fn grounds(high: Pixels, material: bool, cx: &App) -> impl IntoElement {
+    let look = cx.look();
+    #[cfg(not(windows))]
+    let shadow = look.shadow(crate::tokens::Depth::Alone);
+    // Without a material it is a sheet of its own.
+    let covers = if material { look.launcher_cover } else { 1. };
+    let (cover, veil) = (look.tone.overlay.opacity(covers), look.fill.launcher);
+    let veil = veil.opacity(1. - covers);
+    canvas(
+        |_, _, _| (),
+        move |window_bounds, (), window, _| {
+            #[cfg(windows)]
+            let bounds = window_outlines(high, window_bounds.size.width);
+            #[cfg(not(windows))]
+            let bounds = outlines(high);
+            let both = bounds
+                .map(|(bounds, round)| (bounds + window_bounds.origin, round))
+                .into_iter()
+                .filter(|(bounds, _)| bounds.size.height > px(0.));
+            #[cfg(not(windows))]
+            for (bounds, round) in both.clone() {
+                window.paint_drop_shadows(bounds, round.into(), &shadow);
+            }
+            for (_key, (bounds, round)) in (1..).zip(both) {
+                #[cfg(not(windows))]
+                window.paint_opening(_key, bounds, round.into());
+                for tone in [cover, veil] {
+                    if tone.a > 0. {
+                        window.paint_quad(fill(bounds, tone).corner_radii(round));
+                    }
+                }
+            }
+        },
+    )
+    .absolute()
+    .inset_0()
 }
 
 fn pane(round: Pixels, cx: &App) -> Div {
     let look = cx.look();
-    // Where the system lays no material of the right form under it, its own
-    // ground is whole.
-    let cover = if cfg!(target_os = "windows") {
-        1.
-    } else {
-        look.launcher_cover
-    };
     div()
         .relative()
         .flex_none()
         .w_full()
         .rounded(round)
-        .bg(look.tone.material.opacity(cover))
-        .shadow(look.shadow(Depth::Overlay))
         .occlude()
         .child(
             div()
@@ -77,40 +146,53 @@ fn pane(round: Pixels, cx: &App) -> Div {
         )
 }
 
-/// The whole of it, in its window. A press beside its two pieces is one
-/// somewhere else.
-pub fn sheet(line: impl IntoElement, piece: impl IntoElement, leave: Handler, cx: &App) -> Div {
+/// The whole of it, in its window. The piece is so high, and isn't there when
+/// it holds nothing. `material` says whether the system lays one under both. A
+/// press beside them is one somewhere else.
+pub fn sheet(
+    line: impl IntoElement,
+    piece: impl IntoElement,
+    high: Pixels,
+    material: bool,
+    leave: Handler,
+    cx: &App,
+) -> Div {
     let (sides, above, below) = size::launcher_air();
     let (line_round, round) = corners();
     div()
+        .relative()
         .size_full()
-        .flex()
-        .flex_col()
-        .gap(size::launcher_gap())
         .px(sides)
         .pt(above)
         .pb(below)
         .on_mouse_down(MouseButton::Left, move |_, window, cx| leave(window, cx))
+        .child(grounds(high, material, cx))
         .child(
-            pane(line_round, cx)
-                .h(size::launcher_line())
-                .debug_selector(|| "launcher-line".into())
-                .child(line),
-        )
-        .child(
-            pane(round, cx)
-                .flex_1()
-                .min_h_0()
-                .debug_selector(|| "launcher-piece".into())
+            div()
+                .relative()
+                .flex()
+                .flex_col()
+                .gap(size::launcher_gap())
                 .child(
-                    div()
-                        .size_full()
-                        .flex()
-                        .flex_col()
-                        .rounded(round)
-                        .overflow_hidden()
-                        .child(piece),
-                ),
+                    pane(line_round, cx)
+                        .h(size::launcher_line())
+                        .debug_selector(|| "launcher-line".into())
+                        .child(line),
+                )
+                .when(high > px(0.), |el| {
+                    el.child(
+                        pane(round, cx)
+                            .h(high)
+                            .debug_selector(|| "launcher-piece".into())
+                            .child(
+                                div()
+                                    .size_full()
+                                    .rounded(round)
+                                    .overflow_hidden()
+                                    .child(piece),
+                            ),
+                    )
+                }),
         )
 }
 
@@ -214,12 +296,15 @@ impl RenderOnce for Line {
                 )
                 .on_click(move |_, window, cx| back(window, cx)),
         };
+        // Its sign stands over the middle of those below it.
+        let edge = size::launcher_edge() + (size::launcher_lead() - size::icon_l()) / 2.;
         div()
             .flex()
             .size_full()
             .items_center()
-            .gap(size::launcher_words() - size::launcher_edge() - size::icon_l())
-            .px(size::launcher_edge())
+            .gap(size::launcher_words() - edge - size::icon_l())
+            .pl(edge)
+            .pr(size::launcher_edge())
             .step(text::typed())
             .child(lead)
             .child(
@@ -231,11 +316,13 @@ impl RenderOnce for Line {
                     .overflow_hidden()
                     .when(self.typed.is_empty(), |el| {
                         el.child(
+                            // The caret has its own room before it.
                             over()
+                                .pl(if self.says { px(0.) } else { space::s4() })
                                 .text_color(if self.says {
                                     look.ink.primary
                                 } else {
-                                    look.ink.tertiary
+                                    look.ink.hint
                                 })
                                 .child(self.hint.clone()),
                         )
@@ -243,7 +330,7 @@ impl RenderOnce for Line {
                     .when(!self.typed.is_empty() && !self.rest.is_empty(), |el| {
                         el.child(
                             over()
-                                .text_color(look.ink.tertiary)
+                                .text_color(look.ink.hint)
                                 // The words themselves only take their room.
                                 .child(div().flex_none().invisible().child(self.typed.clone()))
                                 .child(div().min_w_0().one_line().child(self.rest)),

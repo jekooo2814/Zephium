@@ -13,11 +13,13 @@ mod tiles;
 use std::sync::Arc;
 use std::time::Instant;
 
-use gpui::{Anchor, AnyElement, ClipboardItem, Context, IntoElement, ParentElement, Styled, Task};
+use gpui::{
+    Anchor, AnyElement, ClipboardItem, Context, IntoElement, ParentElement, Pixels, Styled, Task,
+};
 use zephium_core::zoom;
 pub(super) use zephium_host::page_tools::{PageAsk, PageState as Tools};
 use zephium_ui::movement::between;
-use zephium_ui::parts::{Body, Button, ButtonSize, Menu, MenuItem, Opens, Typed as _};
+use zephium_ui::parts::{Body, Button, ButtonSize, Menu, MenuItem, Name, Opens, Typed as _};
 use zephium_ui::sign::Sign;
 use zephium_ui::tokens::{motion, size, space, text, ActiveLook as _};
 
@@ -39,6 +41,8 @@ pub(super) struct Front {
     pub(super) card: Option<CardId>,
     follows: Option<Task<()>>,
     pub tools: Arc<Tools>,
+    /// A citation waiting for this front page's document and presentation.
+    pub(super) passage: Option<(String, String)>,
     coming: Coming,
     pub(super) find: Option<find::Find>,
     site: site::Site,
@@ -94,6 +98,15 @@ impl Coming {
     }
 }
 
+/// What stays at the end of a page's line: first the figures and what was
+/// pinned give way, then the buttons. That a page is not secure is always said.
+#[derive(Clone, Copy, Debug, PartialEq, PartialOrd)]
+pub(in crate::shell) enum Kept {
+    All,
+    Main,
+    Warning,
+}
+
 impl Shell {
     /// Follows what is done with the page in front, for as long as it is.
     pub(super) fn follow_page(&mut self, cx: &mut Context<Self>) {
@@ -111,6 +124,7 @@ impl Shell {
                 ..Default::default()
             };
         }
+        self.find_passage(cx);
         let Some(id) = id.filter(|_| self.front.follows.is_none()) else {
             return;
         };
@@ -119,6 +133,7 @@ impl Shell {
         };
         self.front.tools = feed.borrow_and_update().clone();
         self.find_watch(cx);
+        self.find_passage(cx);
         if self.front.talk.is_some() {
             self.refresh_talk(cx);
         }
@@ -133,6 +148,7 @@ impl Shell {
             // The page was put away; the next one has tools of its own.
             let _ = this.update(cx, |this, cx| {
                 this.front.follows = None;
+                this.front.passage = None;
                 cx.notify();
             });
         }));
@@ -141,6 +157,7 @@ impl Shell {
     fn take_tools(&mut self, tools: Arc<Tools>, cx: &mut Context<Self>) {
         let old = std::mem::replace(&mut self.front.tools, tools);
         self.find_watch(cx);
+        self.find_passage(cx);
         if self.front.talk.is_some()
             && (old.epoch != self.front.tools.epoch || self.front.tools.needs_about())
         {
@@ -254,17 +271,49 @@ impl Shell {
         Some((part, strong))
     }
 
+    /// How wide what stands at the end of the line is.
+    pub(super) fn page_end_wide(&self, kept: Kept, cx: &gpui::App) -> Pixels {
+        let Some(id) = self.open_page_id() else {
+            return Pixels::ZERO;
+        };
+        let small = size::control_s() + space::s2();
+        let words = |words: String| {
+            Name::seen(&words.into(), text::label(), Pixels::MAX, cx).1 + size::pad_s().1 * 2.
+        };
+        let percent = self.page_zoom();
+        let zoom = || words(format!("{percent}%")) + space::s2();
+        let whole = kept < Kept::Warning;
+        if self.local_pdf(id) {
+            return if whole { zoom() } else { Pixels::ZERO };
+        }
+        let mut wide = Pixels::ZERO;
+        if self
+            .page_address(id)
+            .is_some_and(|url| !site::unread_by_others(&url))
+        {
+            wide += words("Not secure".into());
+        }
+        if kept == Kept::All && percent != self.usual_zoom() {
+            wide += zoom();
+        }
+        if whole {
+            let sounds = self.page_state(id).is_some_and(|p| p.audible || p.muted);
+            wide += small * (1. + f32::from(u8::from(sounds)));
+        }
+        wide
+    }
+
     /// What stands at the end of the address: only what is so now, and the one
     /// place for what belongs to the site.
-    pub(super) fn page_end(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub(super) fn page_end(&mut self, kept: Kept, cx: &mut Context<Self>) -> Option<AnyElement> {
         let id = self.open_page_id()?;
         if self.local_pdf(id) {
-            return Some(
+            return (kept < Kept::Warning).then(|| {
                 Button::new("pdf-zoom", format!("{}%", self.page_zoom()))
                     .size(ButtonSize::Small)
                     .on_press(self.on_shell(cx, |s, _, cx| s.zoom_page(None, cx)))
-                    .into_any_element(),
-            );
+                    .into_any_element()
+            });
         }
         let url = self.page_address(id)?;
         let look = cx.look();
@@ -284,7 +333,8 @@ impl Shell {
                 }))
         });
         let percent = self.page_zoom();
-        let zoomed = (percent != self.usual_zoom()).then(|| {
+        let zooms = kept == Kept::All && percent != self.usual_zoom();
+        let zoomed = zooms.then(|| {
             Button::new("page-zoom", format!("{percent}%"))
                 .size(ButtonSize::Small)
                 .on_press(self.on_shell(cx, |this, _, cx| this.zoom_page(None, cx)))
@@ -297,7 +347,8 @@ impl Shell {
                 .text_color(look.status.wait.text)
                 .child("Not secure")
         });
-        let site = self.site_button(id, &url, cx);
+        let whole = kept < Kept::Warning;
+        let site = whole.then(|| self.site_button(id, &url, cx));
         Some(
             gpui::div()
                 .flex()
@@ -306,8 +357,8 @@ impl Shell {
                 .gap(space::s2())
                 .children(open)
                 .children(zoomed)
-                .children(sound)
-                .child(site)
+                .children(sound.filter(|_| whole))
+                .children(site)
                 .into_any_element(),
         )
     }

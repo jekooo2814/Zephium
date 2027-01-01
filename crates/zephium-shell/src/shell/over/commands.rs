@@ -379,13 +379,6 @@ const OWN: &[Own] = &[
         &["automatic updates", "auto update"],
     ),
     own(
-        "protection",
-        "Warn about dangerous pages",
-        Sign::Warning,
-        Does::Switch(&[P::Protection]),
-        &["phishing", "malware", "safe browsing"],
-    ),
-    own(
         "settings.look",
         "Look settings",
         Sign::Palette,
@@ -642,9 +635,9 @@ const SAID: &[Said] = &[
     ),
     (
         "tool.ai",
-        "Ask the agent",
+        "",
         Sign::Agent,
-        &["assistant", "chat", "ai"],
+        &["agent", "assistant", "chat", "ai"],
     ),
     (
         "tool.history",
@@ -745,7 +738,6 @@ pub fn commands(here: &Here) -> Named {
                 None => continue,
             },
             Does::FocusEnd if here.focus.is_none() => continue,
-            Does::Switch([P::Protection]) if !cfg!(windows) => continue,
             Does::Clear(_) => "History".to_owned(),
             Does::Focus => "A round without distractions".to_owned(),
             Does::Copied => "What you copied before".to_owned(),
@@ -770,7 +762,11 @@ pub fn commands(here: &Here) -> Named {
         } else {
             continue;
         };
-        let name = if name.is_empty() { known.name } else { name };
+        let name = match (*id, name.is_empty()) {
+            ("tool.ai", _) => crate::shell::creature::ask(),
+            (_, true) => known.name.into(),
+            _ => (*name).into(),
+        };
         let thing = Thing::new(What::Command(known.id), name, 20.).detail(detail);
         all.push(also.iter().fold(thing, |thing, name| thing.also(name)));
     }

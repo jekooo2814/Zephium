@@ -3,15 +3,16 @@
 
 use gpui::prelude::FluentBuilder as _;
 use zephium_host::cards::runs::{
-    spoken, Chapter, Item, Section, Span, Spot, Stands, Style, Wait, Words,
+    spoken, Chapter, Hand, Item, Section, Span, Spot, Stands, Style, Wait, Words,
 };
 use zephium_ui::parts::answer::{
     self as look, Act, Cited, Course, Hears, Lines, Mark, Onward, Prose, Quote, Run, Shelf, Shot,
     Snippet, Strip, Thing, Trace, Way,
 };
 use zephium_ui::parts::found::{self, Still, Whose};
+use zephium_ui::parts::{Check, Checked};
 use zephium_ui::sign::Sign;
-use zephium_ui::tokens::{space, text, Step};
+use zephium_ui::tokens::{space, text, Near, Step};
 
 use super::hands::Where;
 use super::layer::{AnswerLayer, Sight};
@@ -38,7 +39,7 @@ pub(super) fn of_block(doc: &AnswerView, words: &[Span]) -> Option<u16> {
     doc.blocks.iter().find(is).map(|b| b.id)
 }
 
-fn section(block: &Block) -> Option<&Section> {
+pub(super) fn section(block: &Block) -> Option<&Section> {
     match &block.part {
         Part::Written(section) => Some(section),
         _ => None,
@@ -92,12 +93,12 @@ impl AnswerView {
         let told = self.stands.iter().flat_map(|layout| &layout.words);
         let sections = self.blocks.iter().filter_map(section);
         let written = sections.flat_map(|section| match section {
-            Section::Text { words } | Section::Turned { words } => std::slice::from_ref(words),
+            Section::Text { words } => std::slice::from_ref(words),
             Section::List { items, .. } => items,
             _ => &[],
         });
         told.chain(written).flatten().find_map(|span| match span {
-            Span::Says { page, words } if *page == n => Some(words.as_str()),
+            Span::Says { page, words } if *page == n && !words.is_empty() => Some(words.as_str()),
             _ => None,
         })
     }
@@ -204,8 +205,9 @@ pub(super) fn cites(section: &Section) -> Vec<Cite> {
         | Section::Video { .. }
         | Section::Code { .. }
         | Section::Note { .. }
+        | Section::By { .. }
         | Section::Next { .. } => vec![],
-        Section::Text { words } | Section::Turned { words } => of(words),
+        Section::Text { words } => of(words),
         Section::List { items, .. } => items.iter().flat_map(of).collect(),
         Section::Facts { items } => items.iter().flat_map(|i| of(&i.value)).collect(),
         Section::Grid { rows, heads, .. } => rows
@@ -257,7 +259,8 @@ fn opening(section: &Section) -> Vec<Item> {
 pub(super) fn letters(section: &Section) -> usize {
     match section {
         Section::Title { text } | Section::Heading { text } => text.chars().count(),
-        Section::Text { words } | Section::Turned { words } => spoken(words).chars().count(),
+        Section::Text { words } => spoken(words).chars().count(),
+        Section::By { parts } => parts.iter().map(|p| p.chars().count() + 2).sum(),
         Section::List { items, .. } => items.iter().map(|w| spoken(w).chars().count()).sum(),
         _ => 0,
     }
@@ -269,7 +272,7 @@ pub(super) fn high(section: &Section) -> f32 {
     match section {
         Section::Title { text } => (text.chars().count() as f32 / 46.).ceil().max(1.) * 28.,
         Section::Heading { .. } | Section::Next { .. } => 26.,
-        Section::Text { .. } | Section::Turned { .. } => lines(letters(section)),
+        Section::Text { .. } | Section::By { .. } => lines(letters(section)),
         Section::List { items, .. } => {
             let each = items.iter().map(|w| lines(spoken(w).chars().count()) + 8.);
             each.sum()
@@ -318,7 +321,8 @@ pub(super) fn face(section: &Section) -> Option<Cite> {
 pub(super) fn kept(section: &Section) -> Option<String> {
     let lines: Vec<String> = match section {
         Section::Title { text } | Section::Heading { text } => vec![text.clone()],
-        Section::Text { words } | Section::Turned { words } => vec![spoken(words)],
+        Section::Text { words } => vec![spoken(words)],
+        Section::By { parts } => vec![super::stands::based_on(parts)],
         Section::List { style, items } => items
             .iter()
             .enumerate()
@@ -440,7 +444,9 @@ impl AnswerLayer {
                             page: doc.apart(*n),
                             icon: self.tuned(&source.icon, &sight.look),
                             says: match span {
-                                Span::Says { words, .. } => Some(words.clone().into()),
+                                Span::Says { words, .. } if !words.is_empty() => {
+                                    Some(words.clone().into())
+                                }
                                 _ => None,
                             },
                             shy: false,
@@ -653,7 +659,11 @@ impl AnswerLayer {
                 };
                 self.open_to(doc, place, drawn, (step, ink), sight, cx)
             }
-            Section::Text { words } | Section::Turned { words } => {
+            Section::By { parts } => {
+                let words = super::stands::based_on(parts);
+                look::words(words, text::small(), 3, look.ink.secondary, s).into_any_element()
+            }
+            Section::Text { words } => {
                 let step = match voice {
                     Voice::Glance => Step {
                         weight: text::label().weight,
@@ -693,6 +703,7 @@ impl AnswerLayer {
                     Style::Steps => Mark::Step,
                     _ => Mark::Point,
                 },
+                boxes: Vec::new(),
                 scale: s,
             }
             .into_any_element(),
@@ -898,7 +909,7 @@ impl AnswerLayer {
         self.standing(doc, block, width, sight, cx)
     }
 
-    fn tasks(
+    pub(super) fn tasks(
         &mut self,
         doc: &AnswerView,
         id: u16,
@@ -909,9 +920,30 @@ impl AnswerLayer {
     ) -> AnyElement {
         let s = sight.scale;
         let made = self.made.contains(&id);
+        let ready = live && doc.next.is_none();
+        let ticked = doc.stands.as_ref().map_or(&[][..], |l| &l.ticked);
+        let mut open = 0;
+        let mut boxes = Vec::with_capacity(items.len());
+        for (i, line) in items.iter().map(|words| spoken(words)).enumerate() {
+            let done = ticked.contains(&line);
+            open += usize::from(!done);
+            let checked = if done { Checked::Yes } else { Checked::No };
+            let mut tick = Check::new(("tick", (id as usize) << 8 | i), line.clone(), checked)
+                .bare()
+                .near(Near(s.0));
+            if ready {
+                let layer = cx.weak_entity();
+                tick = tick.on_change(move |_, _, cx| {
+                    let hand = Hand::Tick(line.clone());
+                    let _ = layer.update(cx, |this, cx| this.change(hand, cx));
+                });
+            }
+            boxes.push((tick.into_any_element(), done));
+        }
         let list = Lines {
             items: self.lines_of(doc, id, items, (sight, trace), cx),
             mark: if made { Mark::Made } else { Mark::ToDo },
+            boxes: if made { Vec::new() } else { boxes },
             scale: s,
         };
         let act = if made {
@@ -919,9 +951,9 @@ impl AnswerLayer {
         } else {
             let (layer, card) = (cx.weak_entity(), doc.card);
             Act::new(
-                match items.len() {
-                    1 => "Make it a task".to_owned(),
-                    n => format!("Make {n} tasks"),
+                match open {
+                    1 => "Keep it as a task".to_owned(),
+                    n => format!("Keep {n} as tasks"),
                 },
                 std::rc::Rc::new(move |_, cx| {
                     let _ = layer.update(cx, |this, cx| {
@@ -933,13 +965,13 @@ impl AnswerLayer {
             )
             .sign(Sign::Task)
         };
-        let ready = live && doc.next.is_none();
+        let keeps = ready && (made || open > 0);
         div()
             .flex()
             .flex_col()
             .gap(s.of(space::s12()))
             .child(list)
-            .when(ready, |el| {
+            .when(keeps, |el| {
                 el.child(
                     div()
                         .flex()
@@ -1148,7 +1180,7 @@ impl AnswerLayer {
 }
 
 /// The name of a stretch of the page.
-fn heading() -> Step {
+pub(super) fn heading() -> Step {
     Step {
         weight: text::title().weight,
         ..text::lead()
@@ -1156,7 +1188,7 @@ fn heading() -> Step {
 }
 
 /// The room between two parts: a heading belongs to what follows it.
-fn between(before: &Block, block: &Block) -> gpui::Pixels {
+pub(super) fn between(before: &Block, block: &Block) -> gpui::Pixels {
     match (section(before), section(block)) {
         (Some(Section::Title { .. } | Section::Heading { .. }), _) => space::s8(),
         (_, Some(Section::Heading { .. })) => space::s32(),

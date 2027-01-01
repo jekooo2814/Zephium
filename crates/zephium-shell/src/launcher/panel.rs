@@ -2,8 +2,8 @@
 //! the person is done, so a launcher nobody looks at draws nothing and holds
 //! no drawing memory. What it knows of the computer outlives it.
 //!
-//! It has one size from the first frame to the last: nothing under the eye
-//! moves because something else was found.
+//! It has one size from the first frame to the last. What lies under its two
+//! pieces follows the lower edge of the second one.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -17,11 +17,14 @@ use gpui_component::Root;
 use zephium_system::Front;
 use zephium_ui::parts::inline::Rope;
 #[cfg(target_os = "macos")]
-use zephium_ui::parts::launcher::corners;
+use zephium_ui::parts::launcher::outlines;
 use zephium_ui::parts::launcher::{whole, with_air};
-use zephium_ui::tokens::{size as sizes, ActiveLook as _};
+use zephium_ui::tokens::size as sizes;
+#[cfg(target_os = "macos")]
+use zephium_ui::tokens::ActiveLook as _;
 
 use super::{Around, Asked, Computer, Launcher, To};
+#[cfg(target_os = "macos")]
 use crate::material::Material;
 
 /// How far down the free part of the screen it begins.
@@ -43,6 +46,7 @@ struct Shown {
     window: Option<AnyWindowHandle>,
     launcher: WeakEntity<Launcher>,
     front: Front,
+    #[cfg(target_os = "macos")]
     material: Option<Material>,
     _subs: Vec<Subscription>,
 }
@@ -214,6 +218,14 @@ impl Panel {
         launcher.read(cx).notes.note.body()
     }
 
+    /// Whether the system has accepted a non-empty ground.
+    #[cfg(all(windows, feature = "measure"))]
+    pub fn material(&self, cx: &App) -> Option<bool> {
+        let launcher = self.0.shown.borrow().as_ref()?.launcher.upgrade()?;
+        let backdrop = launcher.read(cx).backdrop.as_ref();
+        Some(backdrop.is_some_and(super::backdrop::Backdrop::committed))
+    }
+
     #[cfg(test)]
     pub fn launcher(&self) -> Option<gpui::Entity<Launcher>> {
         self.0.shown.borrow().as_ref()?.launcher.upgrade()
@@ -225,6 +237,12 @@ impl Panel {
     }
 
     fn open(&self, to: To, cx: &mut App) {
+        #[cfg(windows)]
+        if zephium_host::cards::ViewConstruction::current().stopping() {
+            return;
+        }
+        #[cfg(windows)]
+        zephium_ui::theme::set_platform(crate::system::read(), cx);
         self.private_clipboard(true, cx);
         let front = Front::now();
         let screen = front.screen().map(DisplayId::new);
@@ -236,7 +254,9 @@ impl Panel {
         }
         let opening = cx.open_window(options, move |window, cx| {
             let state = &this.0;
+            #[cfg(target_os = "macos")]
             let material = clear(window);
+            #[cfg(target_os = "macos")]
             if let Some(material) = &material {
                 material.appearance(cx.look().is_dark());
             }
@@ -244,6 +264,14 @@ impl Panel {
             let launcher = cx.new(|cx| {
                 let mut launcher =
                     Launcher::new(state.around.clone(), state.computer.clone(), window, cx);
+                #[cfg(target_os = "macos")]
+                {
+                    launcher.material = material.is_some();
+                }
+                #[cfg(windows)]
+                {
+                    launcher.backdrop = super::backdrop::Backdrop::new(window, cx);
+                }
                 launcher.come(window, cx);
                 launcher.go_to(&to, window, cx);
                 launcher
@@ -254,12 +282,11 @@ impl Panel {
                 move |_, asked_for: &Asked, cx| match *asked_for {
                     Asked::Back => asked.close(true, cx),
                     Asked::Away => asked.close(false, cx),
-                    Asked::Look(dark) => {
-                        let shown = asked.0.shown.borrow();
-                        let material = shown.as_ref().and_then(|s| s.material.as_ref());
-                        if let Some(material) = material {
-                            material.appearance(dark);
-                        }
+                    #[cfg(target_os = "macos")]
+                    Asked::Look(dark) => asked.on_material(|material| material.appearance(dark)),
+                    #[cfg(target_os = "macos")]
+                    Asked::Stands(high) => {
+                        asked.on_material(|material| material.lay(&outlines(high)));
                     }
                 },
             );
@@ -299,7 +326,10 @@ impl Panel {
             }
             if let Some(shown) = state.shown.borrow_mut().as_mut() {
                 shown.launcher = launcher.downgrade();
-                shown.material = material;
+                #[cfg(target_os = "macos")]
+                {
+                    shown.material = material;
+                }
                 shown._subs = vec![done, leaves];
             }
             root
@@ -308,6 +338,7 @@ impl Panel {
             window: None,
             launcher: WeakEntity::new_invalid(),
             front,
+            #[cfg(target_os = "macos")]
             material: None,
             _subs: Vec::new(),
         }));
@@ -322,6 +353,13 @@ impl Panel {
                     }
                     return None;
                 };
+                #[cfg(windows)]
+                if zephium_host::cards::ViewConstruction::current().stopping() {
+                    drop(shown);
+                    let _ = this.dismiss(cx);
+                    let _ = window.update(cx, |_, window, _| window.remove_window());
+                    return None;
+                }
                 let wanted = shown.as_mut().map(|s| s.window = Some(window.into()));
                 drop(shown);
                 let laid = window.update(cx, |_, window, _| match wanted {
@@ -339,6 +377,14 @@ impl Panel {
             }
         })
         .detach();
+    }
+
+    #[cfg(target_os = "macos")]
+    fn on_material(&self, does: impl FnOnce(&Material)) {
+        let shown = self.0.shown.borrow();
+        if let Some(material) = shown.as_ref().and_then(|s| s.material.as_ref()) {
+            does(material);
+        }
     }
 
     fn shows(&self, launcher: &WeakEntity<Launcher>) -> bool {
@@ -390,6 +436,10 @@ fn options(screen: Option<DisplayId>, cx: &App) -> WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         titlebar: None,
         kind: WindowKind::PopUp,
+        #[cfg(windows)]
+        windows_underlay: true,
+        #[cfg(windows)]
+        window_background: gpui::WindowBackgroundAppearance::Transparent,
         // On a Mac it comes when it is drawn, see [`Laid`].
         show: cfg!(not(target_os = "macos")),
         focus: cfg!(not(target_os = "macos")),
@@ -421,28 +471,7 @@ fn place(area: Bounds<Pixels>, wanted: gpui::Size<Pixels>) -> Bounds<Pixels> {
 /// The window is clear, and only its two pieces lie on something.
 #[cfg(target_os = "macos")]
 fn clear(window: &mut Window) -> Option<Material> {
-    let (sides, above, below) = sizes::launcher_air();
-    let all = window.viewport_size();
-    let wide = all.width - sides * 2.;
-    let line = sizes::launcher_line();
-    let top = above + line + sizes::launcher_gap();
-    let (line_round, round) = corners();
-    let piece = |y, high| Bounds::new(point(sides, y), size(wide, high));
-    Material::under(
-        window,
-        &[
-            (piece(above, line), line_round),
-            (piece(top, all.height - top - below), round),
-        ],
-    )
-}
-
-/// Here a material always fills the whole window, so both pieces have a ground
-/// of their own.
-#[cfg(target_os = "windows")]
-fn clear(window: &mut Window) -> Option<Material> {
-    window.set_background_appearance(gpui::WindowBackgroundAppearance::Transparent);
-    None
+    Material::under(window, &outlines(px(0.)))
 }
 
 #[cfg(target_os = "macos")]

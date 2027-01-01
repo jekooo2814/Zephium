@@ -1268,6 +1268,11 @@ impl Frame {
             }
         }
 
+        // A retained view can be drawn again before its first present.
+        #[cfg(windows)]
+        if self.scene.underlay.get_mut().is_none() {
+            self.scene.underlay.set(prev_frame.scene.underlay.take());
+        }
         self.scene.finish();
     }
 }
@@ -2009,6 +2014,8 @@ impl Window {
         cx: &mut App,
     ) -> Result<Self> {
         let WindowOptions {
+            #[cfg(windows)]
+            windows_underlay,
             window_bounds,
             titlebar,
             focus,
@@ -2063,6 +2070,8 @@ impl Window {
         let mut platform_window = cx.platform.open_window(
             handle,
             WindowParams {
+                #[cfg(windows)]
+                windows_underlay,
                 window_bounds,
                 titlebar,
                 kind,
@@ -3854,6 +3863,27 @@ impl Window {
             .set_background_appearance(background_appearance);
     }
 
+    /// Changes when the renderer replaces the target above a caller's visuals.
+    /// Zero while the target cannot draw, or absent without composition.
+    #[cfg(windows)]
+    pub fn underlay_generation(&self) -> Option<u64> {
+        self.platform_window.underlay_generation()
+    }
+
+    /// Replace the pending underlay change for this window's next swap.
+    #[cfg(windows)]
+    pub fn on_underlay_present(
+        &mut self,
+        generation: u64,
+        apply: impl Fn(crate::UnderlayPhase) + 'static,
+    ) {
+        let update = crate::UnderlayUpdate {
+            generation,
+            apply: Box::new(apply),
+        };
+        self.next_frame.scene.underlay.set(Some(update));
+    }
+
     /// Normal and highlighted system colours in high contrast.
     #[cfg(windows)]
     pub fn caption_contrast(&self) -> Option<[(Hsla, Hsla); 2]> {
@@ -4544,6 +4574,13 @@ impl Window {
         let _foreground_turn = profiler::journal::foreground_turn();
         #[cfg(feature = "profiler")]
         let present_start = self.window_profiler.now();
+        #[cfg(windows)]
+        if let Some(update) = self.rendered_frame.scene.underlay.get_mut() {
+            let generation = self.platform_window.underlay_generation();
+            if generation != Some(0) && generation != Some(update.generation) {
+                self.rendered_frame.scene.underlay.set(None);
+            }
+        }
         crate::fast::composition::present(self);
         #[cfg(feature = "profiler")]
         self.window_profiler.record_present(

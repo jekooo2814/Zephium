@@ -36,20 +36,20 @@ macro_rules! known {
 known! {
     "Voice" { "work.dictate" Talk "Talk or dictate" }
     "Pages" {
-        "tab.new" NewPage "New card"
-        "url.focus" FocusField "Open the field"
-        "tab.close" CloseCard "Close the card"
+        "tab.new" NewPage "New page"
+        "url.focus" FocusField "Open search"
+        "tab.close" CloseCard "Close page"
         "nav.back" GoBack "Back"
         "nav.forward" GoForward "Forward"
         "nav.reload" Reload "Reload"
         "nav.home" Home(HomeKey::Page) "Go home"
         "find.show" FindWords "Find in page"
-        "find.next" FindNext "Find the next one"
-        "find.previous" FindPrevious "Find the one before"
+        "find.next" FindNext "Find next"
+        "find.previous" FindPrevious "Find previous"
         "page.reader" ReadPage "Reader"
-        "page.captureTask" CatchTask "Capture a task"
+        "page.captureTask" CatchTask "New task from page"
         "page.clipNote" ClipNote "Save a passage to Notes"
-        "note.picture" ClipPicture "Save page picture to Notes"
+        "note.picture" ClipPicture "Save screenshot to Notes"
         "split.choose" SideBySide "Open side by side"
         "page.copyLink" CopyLink "Copy link"
         "page.save" SavePage "Save page"
@@ -61,9 +61,9 @@ known! {
         "tab.reopen" ReopenPage "Reopen closed page"
         "tab.next" NextPage "Next page"
         "tab.previous" PreviousPage "Previous page"
-        "nav.hardReload" HardReload "Reload without cache"
+        "nav.hardReload" HardReload "Force reload"
         "nav.stop" StopPage "Stop loading"
-        "page.devtools" Inspector "Inspector"
+        "page.devtools" Inspector "Developer tools"
         "window.fullscreen" FullScreen "Full screen"
         "tool.notes" OpenNotes "Notes"
         "note.new" BlankNote "New note"
@@ -80,8 +80,8 @@ known! {
         "zoom.out" ZoomOut "Smaller"
         "zoom.reset" ShowAll "Usual size, or the whole canvas"
         "sidebar.toggleCompact" ToggleSidebar "Show or hide the sidebar"
-        "tab.recent.next" NextRecent "Next recent card"
-        "tab.recent.previous" PreviousRecent "Previous recent card"
+        "tab.recent.next" NextRecent "Next recent page"
+        "tab.recent.previous" PreviousRecent "Previous recent page"
         "window.newPrivate" PrivateWindow "New private window"
     }
     "Spaces and apps" {
@@ -349,9 +349,9 @@ pub(in crate::shell) fn wire(el: Stateful<Div>, cx: &mut Context<Shell>) -> Stat
         cx.listener(|s, _: &StopPage, w, cx| s.command(crate::shell::Command::StopLoading, w, cx)),
     )
     .on_action(cx.listener(|this, _: &OpenSettings, _, cx| this.turn_to(Panel::Settings, cx)))
-    .on_action(cx.listener(|this, _: &OpenHistory, _, cx| this.turn_to(Panel::History, cx)))
-    .on_action(cx.listener(|this, _: &OpenBookmarks, _, cx| this.turn_to(Panel::Bookmarks, cx)))
-    .on_action(cx.listener(|this, _: &OpenDownloads, _, cx| this.turn_to(Panel::Downloads, cx)))
+    .on_action(cx.listener(|s, _: &OpenHistory, w, cx| s.turn_tool(Panel::History, w, cx)))
+    .on_action(cx.listener(|s, _: &OpenBookmarks, w, cx| s.turn_tool(Panel::Bookmarks, w, cx)))
+    .on_action(cx.listener(|s, _: &OpenDownloads, w, cx| s.turn_tool(Panel::Downloads, w, cx)))
     .on_action(
         cx.listener(|this, _: &About, _, cx| this.show_settings(super::SettingsGroup::About, cx)),
     )
@@ -393,7 +393,12 @@ impl Shell {
     }
 
     /// Brings a tool with the keyboard in it, or leaves it when it has it.
-    fn turn_tool(&mut self, panel: Panel, window: &mut gpui::Window, cx: &mut Context<Self>) {
+    pub(in crate::shell) fn turn_tool(
+        &mut self,
+        panel: Panel,
+        window: &mut gpui::Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.places.open == Some(panel) {
             self.previous_panel(cx);
         } else if self.card_shows(panel) && self.card_writes(window, cx) {

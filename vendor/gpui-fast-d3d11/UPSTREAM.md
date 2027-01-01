@@ -37,6 +37,12 @@ on the same device uses a different gamma, contrast or subpixel order.
   limit worker memory. The layer pixel tests import their shared
   fixtures from the sibling `gpui-fast` fork.
 
+- Carry the window's choice of topmost composition target through renderer
+  creation and device recovery. Other windows keep the lower target.
+  For a single surface, notify the underlay just before the swap and
+  report whether the swap chain accepted the frame. Exercise the same
+  order on a rounded window after occlusion, with and without a redraw.
+
 ## Caption regression
 
 The layer pixel harness checks that an opaque ground becomes fully transparent
