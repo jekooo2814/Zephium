@@ -71,6 +71,7 @@ function answerSnapshot(find, listed, sized, thumb, siteMark) {
     const unit = selected(weather, ".wob-unit .wob_t", 8) ||
       field(oneVisible(weather, '.wob-unit span.wob_t[aria-disabled=true]'), 8) ||
       field(oneVisible(weather, '[role=radio][aria-checked=true],[aria-pressed=true],[data-attrid=temperature_unit]'), 8);
+    const matchesUnit = (letter) => unit === (letter === "C" || letter === "c" ? "°C" : "°F");
     const location = field(find("#wob_loc"));
     const place = !location || apply(test, /^(weather|météo)$/i, [location])
       ? read(weather, '[data-attrid=location],[itemprop=addressLocality]') : location;
@@ -90,7 +91,7 @@ function answerSnapshot(find, listed, sized, thumb, siteMark) {
       if (!el) break;
       const said =
         apply(test, /^([−-]?\d{1,3})\s*°\s*(C|F)[a-zé]*\s+(.*?(\d{1,2}(?::\d\d)?(?:\s*[ap]m)?))$/i, [label(el)]);
-      if (!said || "°" + said[2] !== unit) continue;
+      if (!said || !matchesUnit(said[2])) continue;
       const hour = noPrototype({ at: said[4], temperature: said[1] }, null);
       const rain = apply(test, /^(\d{1,3})\s*%\s+(.*)$/, [label(apply(item, wet, [hours.length]))]);
       if (rain && rain[2] === said[3]) hour.rain = rain[1];
@@ -144,7 +145,7 @@ function answerSnapshot(find, listed, sized, thumb, siteMark) {
         hourly: hours.length ? hours : list(weather, '#wob_gs [aria-label]', 32, (el) => {
           const label = prop(el, "aria-label", 96);
           const parts = label && apply(test, /^(\d{1,2}(?::\d\d)?\s*(?:am|pm)?)\s*[:,]\s*([−-]?\d{1,3})\s*°([CF])?$/i, [label]);
-          if (parts && (!parts[3] || "°" + parts[3] === unit))
+          if (parts && (!parts[3] || matchesUnit(parts[3])))
             return { at: parts[1], temperature: parts[2] };
         }),
         days: list(weather, "#wob_dp .wob_df", 10, (day) => {
