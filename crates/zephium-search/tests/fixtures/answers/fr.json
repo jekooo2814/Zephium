@@ -20,6 +20,7 @@
   "conversion": "<main><p>100 Euro équivaut à106,86Dollar américain</p><p></p></main><!--answers:[{\"kind\":\"currency\",\"from\":\"100\",\"from_unit\":\"Euro\",\"to\":\"106,86\",\"to_unit\":\"Dollar américain\"}]-->",
   "zones": "<main><p>CET15:00EST09:00</p><p></p></main><!--answers:[{\"kind\":\"time\",\"clock\":\"15:00\",\"place\":\"CET\"},{\"kind\":\"time\",\"clock\":\"09:00\",\"place\":\"EST\"}]-->",
   "zones-header": "<main><p>ZoneHeureCET15:00EST09:00</p><p></p></main><!--answers:[{\"kind\":\"time\",\"clock\":\"15:00\",\"place\":\"CET\"},{\"kind\":\"time\",\"clock\":\"09:00\",\"place\":\"EST\"}]-->",
+  "zones-extra": "<main><p>ZoneHeureCET15:00EST09:00UTC14:00</p><p></p></main>",
   "roles": "<main><p>Tour EiffelHauteur330 m</p><p></p></main><!--answers:[{\"kind\":\"panel\",\"name\":\"Tour Eiffel\",\"people\":[],\"facts\":[{\"id\":\"kc:/location/structure:height\",\"label\":\"Hauteur\",\"value\":\"330 m\"}],\"watch\":[],\"profiles\":[]}]-->",
   "local": "<main><p>Heure à Tokyo12:34</p><p></p></main><!--answers:[{\"kind\":\"time\",\"clock\":\"12:34\",\"place\":\"Tokyo\"}]-->",
   "news-article": "<main><p>Premières images de la LuneJournal09:00</p><p></p></main><!--answers:[{\"kind\":\"story\",\"title\":\"Premières images de la Lune\",\"publisher\":\"Journal\",\"url\":\"/goto?url=CAESsecond\",\"published\":\"09:00\"}]-->"
