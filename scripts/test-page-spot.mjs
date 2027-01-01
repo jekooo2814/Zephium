@@ -88,6 +88,7 @@ function page(texts, { active = null } = {}) {
   const { recipe } = context.__zephiumPageAssistV1;
   return {
     recipe,
+    markStart: () => [lastRange.startContainer.order, lastRange.startOffset],
     markEnd: () => [lastRange.endContainer.order, lastRange.endOffset],
     select(first, from, last, to) {
       chosen = new Range();
@@ -115,6 +116,22 @@ test('a partial quote stops at the last matching fragment', () => {
 });
 
 const list = ['Buy  apples\n', 'today. ', 'Sell apples tomorrow. ', 'Keep apples.'];
+
+test('partial matches never highlight half of an emoji', () => {
+  for (const [length, before] of [[119, 'context'], [47, '']]) {
+    const prefix = 'x'.repeat(length);
+    const doc = page([prefix + '🍎']);
+    assert.equal(doc.mark({ q: prefix + '🍎removed', b: before, a: '' }), 0);
+    assert.deepEqual(doc.markEnd(), [0, length]);
+  }
+});
+
+test('a surviving fragment starts after a partially matched emoji', () => {
+  const tail = 'y'.repeat(47);
+  const doc = page(['🍎' + tail]);
+  assert.equal(doc.mark('x'.repeat(23) + '🍎' + tail), 0);
+  assert.deepEqual(doc.markStart(), [0, 2]);
+});
 
 test('of several places the one with the same surroundings is taken', () => {
   const doc = page(list);

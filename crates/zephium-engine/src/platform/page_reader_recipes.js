@@ -287,6 +287,10 @@
       size = head.length;
     }
     if (at < 0) return null;
+    // Fixed-width fragments can start or end inside a UTF-16 pair.
+    if (/[\udc00-\udfff]/.test(index.hay[at])) { at += 1; size -= 1; }
+    if (/[\ud800-\udbff]/.test(index.hay[at + size - 1])) size -= 1;
+    if (size < 2) return null;
     const start = locate(index, at, false), end = locate(index, at + size, true);
     if (!start || !end) return null;
     const range = doc.createRange();
