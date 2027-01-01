@@ -78,6 +78,8 @@ function page(texts, { active = null } = {}) {
       isCollapsed: chosen === null,
       rangeCount: chosen ? 1 : 0,
       getRangeAt: () => chosen,
+      toString: () =>
+        chosen.startContainer.data.slice(chosen.startOffset, chosen.endOffset),
     }),
     matchMedia: () => ({ matches: true }),
     performance: { now: () => 0 },
@@ -117,6 +119,24 @@ test('of several places the one with the same surroundings is taken', () => {
   assert.equal(doc.mark({ q: 'apples', b: '', a: 'tomorrow.' }), 2);
   assert.equal(doc.mark({ q: 'pears', b: 'Sell ', a: '' }), null);
   assert.equal(doc.recipe('Q1:mark:{"q":"apples","b":1,"a":""}'), 'E');
+});
+
+test('protected inputs suppress an earlier document selection regardless of input type', () => {
+  for (const [type, autocomplete] of [
+    ['password', ''],
+    ['tel', 'one-time-code'],
+    ['number', 'cc-number'],
+  ]) {
+    const active = {
+      tagName: 'INPUT',
+      type,
+      getAttribute: key => key === 'autocomplete' ? autocomplete : null,
+    };
+    const doc = page(['earlier selection'], { active });
+    doc.select(0, 0, 0, 7);
+    assert.equal(doc.recipe('Q1:selection'), 'N');
+    assert.equal(doc.spot(), null);
+  }
 });
 
 test('a selection says where it stands, and is found there again', () => {

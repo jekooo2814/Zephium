@@ -94,8 +94,8 @@
     let text = "";
     const active = doc.activeElement;
     const tag = active && active.tagName;
+    if ((tag === "INPUT" || tag === "TEXTAREA") && protectedField(active)) return "N";
     if (tag === "TEXTAREA" || (tag === "INPUT" && TEXT_TYPES.has(lower(active.type)))) {
-      if (protectedField(active)) return "N";
       const start = active.selectionStart, end = active.selectionEnd;
       if (typeof start === "number" && typeof end === "number" && end > start) {
         text = String(active.value).slice(start, Math.min(end, start + MAX_SELECTION));
@@ -195,8 +195,9 @@
   function spot() {
     const active = doc.activeElement;
     const tag = active && active.tagName;
+    if ((tag === "INPUT" || tag === "TEXTAREA") && protectedField(active)) return "N";
     if (tag === "TEXTAREA" || (tag === "INPUT" && TEXT_TYPES.has(lower(active.type)))) {
-      if (protectedField(active) || active.selectionEnd > active.selectionStart) return "N";
+      if (active.selectionEnd > active.selectionStart) return "N";
     }
     const current = getSelection();
     const root = doc.body || doc.documentElement;
