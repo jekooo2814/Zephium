@@ -7,8 +7,6 @@ mod data;
 mod draw;
 mod fit;
 mod history;
-#[cfg(test)]
-mod tests;
 mod writing;
 
 use gpui::{
@@ -130,6 +128,9 @@ macro_rules! command {
         }
     };
 }
+
+#[cfg(test)]
+mod tests;
 
 /// Keys of its own, under its own name: a canvas around it binds the same ones,
 /// and Delete in a cell must never delete the card.
