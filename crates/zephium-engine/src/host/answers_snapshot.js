@@ -358,11 +358,17 @@ function answerSnapshot(find, listed, sized, thumb, siteMark) {
   if (meets.length) add({ kind: "matches", all: meets });
   // Flights between two towns: who flies, how long and from what price. The
   // days they are for stand in their address.
-  const flights = list(search, 'a[href*="/travel/flights?"]:has(.oYQBg)', 6, (one) => ({
-    url: prop(one, "href"), line: joined(parts(select(one, ".oYQBg"), 160), 160),
-    time: read(one, ".PtB31", 24), price: read(one, ".YK0p7d", 48),
-    logo: attribute(select(one, ".oYQBg img"), "src") || undefined,
-  }));
+  const flights = list(search, 'a[href*="/travel/flights?"]:has(.oYQBg)', 6, (one) => {
+    const detail = oneVisible(one, ".oYQBg");
+    const line = detail && joined(parts(detail, 160), 160);
+    const price = field(oneVisible(one, ".YK0p7d"), 48);
+    const url = prop(one, "href");
+    if (!line || !price || !url) return;
+    return {
+      url, line, time: read(one, ".PtB31", 24), price,
+      logo: attribute(select(detail, "img"), "src") || undefined,
+    };
+  });
   // Those are filled in only once somebody sees them. The airlines' own pages
   // stand under them from the start.
   const sold = flights.length ? flights : list(search, 'a[href^="https://www.google.com/travel/clk/"]:has(.ZhosBf):has(.oYQBg)', 6, (one) => {
