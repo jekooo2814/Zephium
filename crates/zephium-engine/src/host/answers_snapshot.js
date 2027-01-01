@@ -122,10 +122,11 @@ function answerSnapshot(find, listed, sized, thumb, siteMark) {
     const degrees = index ? /\\x22ttm\\x22:\\x22(-|−|\\{1,2}u2212)?(\d{1,3})\\x22/ : /\\x22tm\\x22:\\x22(-|−|\\{1,2}u2212)?(\d{1,3})\\x22/;
     const speed = index ? /\\x22tws\\x22:\\x22(\d{1,3}\s*(?:mph|km\/h|m\/s))\\x22/ : /\\x22ws\\x22:\\x22(\d{1,3}\s*(?:mph|km\/h|m\/s))\\x22/;
     // The timestamp and readings can appear in any order within each hour.
+    const record = /\s*(?:null|\{([^{}]*)\})\s*(?:,|$)/y;
     for (let i = 0; rest && i < 400 && hours.length < 192; i++) {
-      const row = apply(test, /^\s*\{([^{}]{0,2100})\}\s*,?([^]*)$/, [rest]);
+      const row = apply(test, record, [rest]);
       if (!row) break;
-      rest = row[2];
+      if (!row[1] || row[1].length > 2100) continue;
       const one = apply(test, /\\x22dts\\x22:\\x22(?:(?!\\x22).){0,64}?(\d{1,2}(?::\d\d)?)(?:\s|\\{1,2}u202f|\\{1,2}u00a0)*([ap]m)?\\x22/i, [row[1]]);
       if (!one) continue;
       const warm = apply(test, degrees, [row[1]]);
