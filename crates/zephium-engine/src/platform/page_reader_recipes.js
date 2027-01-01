@@ -105,7 +105,7 @@
       const current = getSelection();
       if (current && !current.isCollapsed && current.rangeCount > 0) text = String(current).slice(0, MAX_SELECTION * 2);
     }
-    text = text.replace(/\s+/gu, " ").trim().slice(0, MAX_SELECTION);
+    text = whole(text.replace(/\s+/gu, " ").trim().slice(0, MAX_SELECTION)).trim();
     return text ? "T:" + text : "N";
   }
 
@@ -205,6 +205,9 @@
     const index = textIndex(root), hay = index.hay;
     let from = position(index, chosen.startContainer, chosen.startOffset);
     let to = position(index, chosen.endContainer, chosen.endOffset);
+    // DOM offsets count UTF-16 units. Move the boundaries before deriving context.
+    if (from < to && /[\udc00-\udfff]/.test(hay[from])) from += 1;
+    if (to > from && /[\ud800-\udbff]/.test(hay[to - 1])) to -= 1;
     while (from < to && hay[from] === " ") from += 1;
     while (to > from && hay[to - 1] === " ") to -= 1;
     if (to - from < 2) return "N";

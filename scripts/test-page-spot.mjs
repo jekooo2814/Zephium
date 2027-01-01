@@ -139,6 +139,30 @@ test('a selection says where it stands, and is found there again', () => {
   assert.equal(doc.spot(), null);
 });
 
+test('the selection limit keeps only complete characters in text fields', () => {
+  const field = value => ({
+    tagName: 'TEXTAREA',
+    value,
+    selectionStart: 0,
+    selectionEnd: value.length,
+    getAttribute: () => null,
+  });
+  for (const count of [4094, 4095]) {
+    const prefix = 'a'.repeat(count);
+    const doc = page([], { active: field(prefix + '🍎more') });
+    assert.equal(doc.recipe('Q1:selection'), 'T:' + prefix + (count === 4094 ? '🍎' : ''));
+  }
+});
+
+test('selection boundaries inside an emoji keep the surrounding context aligned', () => {
+  const doc = page(['🍎pear!']);
+  doc.select(0, 1, 0, 6);
+  assert.deepEqual(doc.spot(), ['🍎', 'pear', '!']);
+  const end = page(['pear🍎!']);
+  end.select(0, 0, 0, 5);
+  assert.deepEqual(end.spot(), ['', 'pear', '🍎!']);
+});
+
 test('long words keep their beginning, and no half of a character', () => {
   const doc = page(['x'.repeat(300), '\u{1f34e}'.repeat(300)]);
   doc.select(0, 1, 1, 600);
