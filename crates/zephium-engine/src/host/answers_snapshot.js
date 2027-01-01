@@ -174,7 +174,7 @@ function answerSnapshot(find, listed, sized, thumb, siteMark) {
   }
   const zones = find('[data-attrid=time_converter],[data-attrid=time_zone_converter]');
   if (visible(zones)) {
-    const pair = list(zones, '[role=row],[data-attrid=time_zone]', 3, (row) => ({
+    const pair = list(zones, '[role=row]:not(:has(> [role=columnheader])),[data-attrid=time_zone]', 3, (row) => ({
       kind: "time", clock: field(oneVisible(row, "time,[data-attrid=time]"), 24),
       place: field(oneVisible(row, "[data-attrid=location],[data-attrid=zone],[role=rowheader]"), 96),
     }));
