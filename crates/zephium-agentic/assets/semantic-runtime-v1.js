@@ -1185,7 +1185,11 @@
         const raw = read(characterDataGetter, node);
         if (typeof raw !== "string" || raw.length > 64) return null;
         if (!raw.trim()) continue;
-        if (text.length + raw.length > 64 || /\d$/u.test(text) && /^\d/u.test(raw)) return null;
+        if (/\d$/u.test(text) && /^\d/u.test(raw)) {
+          if (fractionAt !== text.length) return null;
+          text += ".";
+        }
+        if (text.length + raw.length > 64) return null;
         text += raw;
         continue;
       }
@@ -1208,19 +1212,16 @@
         continue;
       }
       if (!styleIsVisible(node) || length + pending.length > 24) return null;
-      if (classes.includes("a-price-fraction") && /\d$/u.test(text)) {
-        fractionAt = text.length;
-        text += ".";
-      }
+      if (length && classes.includes("a-price-fraction")) fractionAt = text.length;
       for (let i = length - 1; i >= 0; i--) pending.push(listItem(children, i));
     }
     if (!moneyAmount(text)) return null;
     const rect = elementRect(element);
     if (!rect || rect.width <= 4 || rect.height <= 4) return null;
-    // The accessible duplicate can supply punctuation only for this same displayed amount.
+    // Match the visible amount.
     if (full !== null) {
       const shown = text.trim();
-      const localized = fractionAt < 0 ? shown : (text.slice(0, fractionAt) + "," + text.slice(fractionAt + 1)).trim();
+      const localized = text[fractionAt] !== "." ? shown : (text.slice(0, fractionAt) + "," + text.slice(fractionAt + 1)).trim();
       if (full.trim() === shown || full.trim() === localized) text = full;
     }
     return earlierPrice(element) ? "Earlier price: " + text : text;
