@@ -356,3 +356,9 @@ test('a protected field gives neither its name nor its words', () => {
   const said = JSON.parse(hand(e => e('input', field)).slice(2));
   assert.deepEqual([said.l, said.t, said.p], ['Protected field', '', true]);
 });
+
+test('a button label keeps the last character whole at the limit', () => {
+  const label = 'a'.repeat(63) + '🌊';
+  const answer = hand(e => e('button', { is: 'button' }, label + '!'));
+  assert.equal(JSON.parse(answer.slice(2)).l, label);
+});
