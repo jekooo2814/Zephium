@@ -99,6 +99,12 @@ fn main() -> Result<()> {
         !checking || cfg!(all(debug_assertions, feature = "check-app")),
         "check build required"
     );
+    if checking || flags().any(|a| a == "--measure") {
+        // Nothing a check does can start a coding agent of the person's own.
+        let stand_ins = std::env::var_os("ZEPHIUM_CHECK_AGENTS").unwrap_or_default();
+        let stand_ins = std::env::split_paths(&stand_ins).collect();
+        zephium_host::cards::outside::protocol::only_in(stand_ins);
+    }
     let probe = std::env::args_os()
         .nth(1)
         .is_some_and(|a| a == "--temporary")
@@ -133,7 +139,7 @@ fn main() -> Result<()> {
         return Ok(());
     }
     let measuring = cfg!(feature = "measure") && flags().any(|a| a == "--measure");
-    let unseen = windows::walking();
+    let unseen = windows::unseen();
     let background = measuring && flags().any(|a| a == "--measure-background");
     let temporary = checking
         || measuring
@@ -231,6 +237,13 @@ fn main() -> Result<()> {
         }
         #[cfg(feature = "measure")]
         println!("MEASURE directory");
+        // A made-up life goes only into a profile that is thrown away.
+        #[cfg(all(debug_assertions, feature = "check-app"))]
+        let life = zephium_host::life::asked().filter(|_| temporary);
+        #[cfg(all(debug_assertions, feature = "check-app"))]
+        if let Some(size) = life {
+            zephium_host::life::furnish(size, &dir).await?;
+        }
         let mut profile = Profile::prepare_for_shell(dir, layout).await?;
         // The first download list is requested while mounting the shell.
         // Name the isolated fixture before that read, including on restart.
@@ -318,23 +331,31 @@ fn main() -> Result<()> {
         #[cfg(feature = "measure")]
         println!("MEASURE launched");
         gpui_component::init(cx);
+        #[cfg(windows)]
+        cx.set_window_appearance(None);
         let appearance = appearance(cx.window_appearance());
         zephium_ui::theme::install(appearance, cx);
         zephium_shell::system::watch(cx);
-        let (decimal, group) = zephium_system::figures();
-        zephium_search::write_figures_as(decimal, group);
+        #[cfg(not(windows))]
+        {
+            let (decimal, group) = zephium_system::figures();
+            zephium_search::write_figures_as(decimal, group);
+        }
         zephium_shell::bind_keys(cx);
         #[cfg(target_os = "macos")]
         zephium_shell::install_menus(cx);
         install_actions(cx, send, temporary);
         cx.spawn(async move |cx| {
-            let frame = if fresh {
-                None
+            let opening = if fresh {
+                zephium_host::cards::OpeningWindow::default()
             } else {
                 initial.await.unwrap_or_default()
             };
             let options = cx.update(|cx| {
-                let mut options = windows::options(frame.as_ref(), None, &[], probe || unseen, cx);
+                let frame = opening.frame.as_ref();
+                #[cfg(windows)]
+                zephium_shell::launcher::wear(&opening.look, frame.map(|w| w.scope.space), cx);
+                let mut options = windows::options(frame, None, &[], probe || unseen, cx);
                 options.focus &= !background;
                 options
             });
@@ -357,7 +378,7 @@ fn main() -> Result<()> {
                 eprintln!("Cannot open the window");
                 std::process::exit(1)
             };
-            #[cfg(feature = "measure")]
+            #[cfg(any(feature = "measure", all(debug_assertions, feature = "check-app")))]
             if unseen {
                 zephium_shell::launcher::Panel::lay_unseen(handle.into(), cx);
             }
@@ -538,6 +559,7 @@ impl App {
                 value
             });
             zephium_ui::theme::set_material(material.is_some(), cx);
+            #[cfg(target_os = "macos")]
             if let Some(material) = &material {
                 material.appearance(cx.look().is_dark());
             }
@@ -607,20 +629,25 @@ impl App {
                 .observe_window_bounds(window, move |_, window, cx| desktop.bounds(id, window, cx));
             let appearance_sub = cx.observe_window_appearance(window, |_, window, cx| {
                 let now = zephium_shell::system::appearance(appearance(window.appearance()));
+                #[cfg(windows)]
+                if cx.look().appearance == now {
+                    return;
+                }
                 zephium_ui::theme::install(now, cx);
             });
             // Every change of the look (appearance, system colours, reduced
             // motion or transparency) reaches the shell from here.
             // The settings tell the shell by themselves, so what the window has
             // is remembered here.
+            #[cfg(target_os = "macos")]
             let mut was_dark = cx.look().is_dark();
             let look_sub = cx.observe_global::<zephium_ui::Look>(move |this, cx| {
                 let look = cx.look();
+                #[cfg(target_os = "macos")]
                 if std::mem::replace(&mut was_dark, look.is_dark()) != look.is_dark() {
                     if let Some(material) = &material {
                         material.appearance(look.is_dark());
                     }
-                    #[cfg(target_os = "macos")]
                     zephium_host::extensions::extension_appearance(look.is_dark());
                 }
                 if this.shell.read(cx).look() != look {

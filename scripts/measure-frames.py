@@ -7,6 +7,7 @@ from pathlib import Path
 import runpy
 memory = runpy.run_path(str(Path(__file__).with_name("check-app.py")))["memory"]
 from measure_support import H, temporary_profile
+import start_app
 
 FAILURES = ("MEASURE failed", "MEASURE unknown", "MEASURE slow page")
 
@@ -28,7 +29,7 @@ with page_server() as srv, temporary_profile("zephium-frames-") as folder, (fold
     env = dict(os.environ, TMPDIR=tmp, TEMP=tmp, TMP=tmp, ZEPHIUM_MEASURE_URL=f"http://127.0.0.1:{srv.server_port}/")
     for key in ("ZEPHIUM_MEASURE_PAIR", "ZEPHIUM_MODEL_ORIGIN", "ZEPHIUM_SEARCH_ORIGIN"):
         env.pop(key, None)
-    with subprocess.Popen([sys.argv[1], "--temporary", "--measure"], env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err) as app:
+    with subprocess.Popen(start_app.command(sys.argv[1], "--temporary", "--measure"), env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err) as app:
         dog = threading.Timer(300, app.kill); dog.start()
         def wait(*words):
             for raw in iter(app.stdout.readline, b""):

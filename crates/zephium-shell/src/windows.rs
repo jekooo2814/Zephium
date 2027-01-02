@@ -9,6 +9,8 @@ mod links;
 #[cfg(windows)]
 mod ready;
 #[cfg(windows)]
+mod region;
+#[cfg(windows)]
 mod tray;
 pub(super) use clipboard::Kept;
 use futures_util::future::{FutureExt as _, LocalBoxFuture, Shared};
@@ -90,6 +92,8 @@ struct Session {
     private_stop: Arc<PrivateStop>,
     #[cfg(windows)]
     ready: Option<ready::Ready>,
+    #[cfg(windows)]
+    _region: Task<()>,
     rescues: Rescues,
     stopping: std::sync::Arc<AtomicBool>,
     profiles: Vec<OpenProfile>,
@@ -156,6 +160,13 @@ pub(super) fn walking() -> bool {
     cfg!(feature = "measure") && flags().any(|a| a == "--walk-launcher")
 }
 
+/// The same for a part of the app check that has no use for the front.
+pub(super) fn unseen() -> bool {
+    walking()
+        || cfg!(all(debug_assertions, feature = "check-app"))
+            && flags().any(|a| a == "--check-unseen")
+}
+
 /// Brings this window before every other.
 fn front(window: &mut Window, cx: &mut gpui::App) {
     // A deferred launcher action can finish after the quit hide pass.
@@ -163,7 +174,7 @@ fn front(window: &mut Window, cx: &mut gpui::App) {
     if zephium_host::cards::ViewConstruction::current().stopping() {
         return;
     }
-    if !walking() {
+    if !unseen() {
         cx.activate(true);
         window.activate_window();
     }
@@ -308,6 +319,8 @@ impl Desktop {
         #[cfg(all(windows, debug_assertions, feature = "check-app"))]
         let keys = keys || (profile.temporary() && ready::checking().is_some());
         let (dispatcher, dispatch) = Dispatcher::new(cx);
+        #[cfg(windows)]
+        let region = region::watch(cx);
         let (save, requested) = async_channel::bounded(1);
         let stopping = Arc::new(AtomicBool::new(false));
         let private_stop = Arc::new(PrivateStop {
@@ -340,6 +353,8 @@ impl Desktop {
                 private_stop,
                 #[cfg(windows)]
                 ready: None,
+                #[cfg(windows)]
+                _region: region,
                 rescues: Default::default(),
                 stopping,
                 profiles: vec![OpenProfile {
@@ -372,6 +387,7 @@ impl Desktop {
             launcher: None,
         })));
         desktop.share_clipboard(clipboard, cx);
+        let left = core.clear_left(interrupted);
         // The fresh run keeps its directory and the warm run owns it. Use
         // the measurement flag for both, without taking personal shortcuts.
         let measure = cfg!(all(windows, feature = "measure")) && flags().any(|a| a == "--measure");
@@ -386,6 +402,7 @@ impl Desktop {
         if keys && !check {
             desktop.install_ready(&core, cx);
         }
+        cx.spawn(async move |_| left.await).detach();
         desktop.mount(&core, product, &mut Some(writer), interrupted, window, cx)?;
         let owner = desktop.clone();
         cx.spawn(async move |cx| {
@@ -575,6 +592,8 @@ impl Desktop {
         if let Some(ready) = &mut s.ready {
             ready.hide();
             ready.retained.remove(&profile);
+        } else if let Ok(hwnd) = host::platform::hwnd(window) {
+            region::listen(hwnd);
         }
         s.windows.push(Link {
             #[cfg(windows)]
@@ -847,8 +866,7 @@ impl Desktop {
             let state = self.0.borrow();
             state.session.as_ref()?.ready.as_ref()?.last.clone()
         });
-        let options =
-            cx.update(|cx| options(saved.as_ref(), beside.as_ref(), &open, walking(), cx));
+        let options = cx.update(|cx| options(saved.as_ref(), beside.as_ref(), &open, unseen(), cx));
         // Show the same quiet first frame as launch, before any store or policy work.
         let handle = cx
             .open_window(options, |_, cx| cx.new(|_| Opening::default()))
@@ -860,6 +878,10 @@ impl Desktop {
                 clips.windowless(None);
             }
         })?;
+        #[cfg(any(feature = "measure", all(debug_assertions, feature = "check-app")))]
+        if unseen() {
+            zephium_shell::launcher::Panel::lay_unseen(handle.into(), cx);
+        }
         #[cfg(windows)]
         if let Some(ready) = self
             .0
@@ -990,6 +1012,11 @@ impl Desktop {
                 marker,
                 temp,
             });
+            cx.spawn({
+                let left = core.clear_left(interrupted);
+                async move |_| left.await
+            })
+            .detach();
             (core, interrupted)
         };
         let result = self
@@ -1751,11 +1778,7 @@ impl Desktop {
             if matches!(watch.steps(), Some((ShutdownStep::Recovery, _))) {
                 return;
             }
-            zephium_host::diagnostics::shutdown_timing(
-                &watch,
-                false,
-                flags().any(|a| a == "--check-app"),
-            );
+            zephium_host::diagnostics::shutdown_timing(&watch, false, show_shutdown_timing());
             match watch.steps() {
                 Some((step, Some(first))) => eprintln!(
                     "Browser shutdown timed out during {} (first failure in {})",
@@ -2074,6 +2097,7 @@ impl OpenProfile {
         let Ok(core) = Rc::try_unwrap(self.core) else {
             return progress.check(false);
         };
+        core.clear_on_quit(deadline).await;
         let mut clean = progress.check(matches!(
             core.shutdown_with_progress(deadline, progress.clone())
                 .await,
@@ -2592,7 +2616,7 @@ impl Session {
             listener.abort();
             let _ = listener.await;
         }
-        if flags().any(|a| a == "--check-app") {
+        if show_shutdown_timing() {
             let missed = self.missed_positions.0.get();
             if missed > 0 {
                 println!("Browser shutdown missed positions {missed}");
@@ -2613,6 +2637,12 @@ impl Session {
         }
         clean
     }
+}
+
+fn show_shutdown_timing() -> bool {
+    flags().any(|a| {
+        a == "--check-app" || cfg!(all(windows, feature = "check-app")) && a == "--temporary"
+    })
 }
 
 fn report_incomplete(progress: &ShutdownProgress) {

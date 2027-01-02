@@ -42,7 +42,7 @@ for line in sys.stdin:
         start = subprocess.Popen
 
         def launch(command, **kwargs):
-            if command[0] == "fixture-shell":
+            if command[-3:] == ["fixture-shell", "--temporary", "--measure"]:
                 command = [sys.executable, "-c", program, str(status), pages, marker]
             return start(command, **kwargs)
 
@@ -55,6 +55,12 @@ for line in sys.stdin:
             self.addCleanup(server.return_value.__enter__.return_value.shutdown.assert_called_once_with)
             runpy.run_path(str(script))
             return output.getvalue()
+
+    def test_launch_uses_the_platform_wrapper(self):
+        command = ["fixture-guard", "fixture-shell", "--temporary", "--measure"]
+        with patch("start_app.command", return_value=command) as wrapper:
+            self.exercise(0)
+            wrapper.assert_called_once_with("fixture-shell", "--temporary", "--measure")
 
     def test_frame_run_does_not_enter_warm_profile_handshake(self):
         with patch.dict(os.environ, {"ZEPHIUM_MEASURE_PAIR": "warm"}):
