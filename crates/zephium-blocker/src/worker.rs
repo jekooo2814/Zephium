@@ -4634,6 +4634,12 @@ mod tests {
             warm.resolve(Compiler::default(), &mut warm_persistent),
             BlockerCompileOutcome::Compiled(_)
         ));
+        // Delivery keeps the recovery source until deferred styles have finished.
+        if warm.pending_styles.is_some() {
+            assert!(warm.catalog.is_some());
+        }
+        warm.finish_styles(Compiler::default(), &mut warm_persistent);
+        assert!(warm.pending_styles.is_none());
         assert_eq!(warm.compilation_attempts, 0);
         assert_eq!(warm.persistent_hits, 1);
         if native_target() == CompileTarget::WebKit {
