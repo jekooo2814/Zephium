@@ -8,7 +8,7 @@ use std::sync::Arc;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     div, img, px, AnyElement, App, Bounds, FocusHandle, Hsla, IntoElement, ParentElement, Pixels,
-    RenderImage, Size, Styled, Window,
+    RenderImage, Size, Styled, StyledImage as _, Window,
 };
 
 pub use crate::model::CardId;
@@ -97,6 +97,8 @@ pub struct Surfaces {
     /// Why a page could not be shown, as last logged.
     faults: HashMap<CardId, String>,
     frame: HashSet<CardId>,
+    /// For how many frames a page could not leave the screen.
+    stays: u8,
     requested: HashSet<CardId>,
     /// Attached at their destination size, but never placed on screen.
     starting: HashMap<CardId, Placement>,
@@ -107,6 +109,8 @@ pub struct Surfaces {
     /// The presses passed on to stand-ins.
     #[cfg(test)]
     pub(crate) tapped: Vec<(CardId, f32, f32)>,
+    #[cfg(test)]
+    pub(crate) pictured: std::cell::RefCell<Vec<CardId>>,
     #[cfg(test)]
     pub(crate) passages: RefCell<Vec<(CardId, String, bool, u64)>>,
     #[cfg(test)]
@@ -121,6 +125,9 @@ pub struct Surfaces {
     pub tint: HashMap<CardId, Hsla>,
 }
 pub type StandIn = Surfaces;
+/// So many frames in a row a page that could not leave is told to again.
+const AGAIN: u8 = 8;
+
 /// Says once why a page is not on screen. Placing runs on every frame, and the
 /// page's address stays out of the log.
 fn fail(faults: &mut HashMap<CardId, String>, id: CardId, step: &str, error: &anyhow::Error) {
@@ -260,6 +267,9 @@ impl Surfaces {
     }
     pub fn search(&self) -> Option<Search> {
         self.main.as_ref()?.borrow().search()
+    }
+    pub fn atlas(&self) -> Option<Arc<zephium_host::maps::Atlas>> {
+        self.main.as_ref()?.borrow().atlas()
     }
     pub fn search_pictures(&self) -> Option<zephium_search::Pictures> {
         self.main.as_ref()?.borrow().search_pictures()
@@ -428,6 +438,29 @@ impl Surfaces {
             link.stop_pointing(&main.borrow(), id)
         }
     }
+    /// What is under their pointer on this page.
+    pub fn under(
+        &self,
+        link: &Link,
+        id: CardId,
+    ) -> Option<tokio::sync::oneshot::Receiver<Option<zephium_host::contract::PagePointed>>> {
+        link.task_under(&self.main.as_ref()?.borrow(), id, None)
+    }
+    pub fn ring(&self, link: &Link, id: CardId, selector: String, n: u8, still: bool) {
+        if let Some(main) = &self.main {
+            link.task_ring(&main.borrow(), id, selector, n, still);
+        }
+    }
+    pub fn unring(&self, link: &Link, id: CardId) {
+        if let Some(main) = &self.main {
+            link.unring(&main.borrow(), id, None);
+        }
+    }
+    pub fn mark(&self, link: &Link, id: CardId, quotes: Vec<String>) {
+        if let Some(main) = &self.main {
+            link.task_mark(&main.borrow(), id, quotes);
+        }
+    }
     pub fn task_spot(
         &self,
         link: &Link,
@@ -466,16 +499,23 @@ impl Surfaces {
     }
     /// The page of a card that is open in this window.
     pub fn item(&self, id: CardId) -> Option<zephium_core::ids::ItemId> {
+        #[cfg(test)]
+        if self.stand_ins.contains_key(&id) {
+            return Some(u128::from_be_bytes(id.bytes()).into());
+        }
         Some(self.main.as_ref()?.borrow().resident(id)?.item)
     }
     pub(crate) fn owns_item(&self, id: CardId, item: zephium_core::ids::ItemId) -> bool {
-        self.main
-            .as_ref()
-            .is_some_and(|m| m.borrow().resident(id).is_some_and(|p| p.item == item))
+        self.item(id) == Some(item)
     }
     /// Whether a page is seen somewhere within `at`.
     pub fn lies_under(&self, at: Bounds<Pixels>) -> bool {
         self.surfaces.values().any(|(_, s)| s.lies_under(rect(at)))
+    }
+    /// Whether there is any live page, which may be on the screen with this
+    /// very frame.
+    pub fn any_live(&self) -> bool {
+        !self.surfaces.is_empty()
     }
     /// The keyboard is in this page.
     pub fn has_keyboard(&self, id: CardId, window: &Window, cx: &App) -> bool {
@@ -546,6 +586,8 @@ impl Surfaces {
         self.main.as_ref()?.borrow().clear_at(id)
     }
     pub fn capture(&self, id: CardId) -> bool {
+        #[cfg(test)]
+        self.pictured.borrow_mut().push(id);
         self.main
             .as_ref()
             .is_some_and(|m| m.borrow_mut().capture(id))
@@ -979,9 +1021,10 @@ impl Surfaces {
         };
         #[cfg(target_os = "macos")]
         surface.drawn_by(window.current_view());
-        // Open, a pinch zooms the page. On the canvas it zooms the canvas.
         surface.pdf_input(main.core.pdf_input(id));
-        surface.pinch_zooms(live.foot);
+        // Open, a pinch and the wheel are the page's. On the canvas they are
+        // the canvas's first.
+        surface.alone(live.foot);
         let placed = surface.place(placement, window).and_then(|_| {
             if main.covered {
                 surface.hide()
@@ -1020,13 +1063,19 @@ impl Surfaces {
     pub fn placed(&mut self) {
         if let Some(m) = &self.main {
             let mut m = m.borrow_mut();
-            for (id, _) in m.shown_pages() {
-                if !self.frame.contains(&id)
-                    && let Some((_, s)) = self.surfaces.get_mut(&id)
-                {
-                    let _ = s.hide();
+            // The view itself says whether it is out, and not what was last
+            // told of it: one that could not leave is told so again.
+            let mut stays = false;
+            for (id, (_, surface)) in &mut self.surfaces {
+                if !self.frame.contains(id) && surface.is_out() {
+                    stays |= surface.hide().is_err();
                 }
             }
+            self.stays = if stays {
+                self.stays.saturating_add(1)
+            } else {
+                0
+            };
             m.placed();
             self.surfaces.retain(|id, (stage, _)| m.holds(*id, *stage));
             self.faults.retain(|id, _| m.exists(*id));
@@ -1057,7 +1106,10 @@ impl Surfaces {
         }
         let Some(main) = &self.main else { return };
         let mut drawn = vec![];
-        let refresh = main.borrow_mut().frame(&mut drawn);
+        // It is tried again at once a few times, and then whenever something
+        // is drawn.
+        let stays = (1..=AGAIN).contains(&self.stays);
+        let refresh = main.borrow_mut().frame(&mut drawn) || stays;
         drawn.retain(|(id, nav)| {
             self.drawn
                 .cards
@@ -1275,7 +1327,9 @@ fn picture_div(live: Live, picture: Option<&Arc<RenderImage>>) -> gpui::Div {
         .h(b.size.height)
         .bg(gpui::white());
     if let Some(picture) = picture {
-        page = page.child(img(picture.clone()).size_full());
+        // One that was taken in another shape is cut, and has no edge.
+        let picture = img(picture.clone()).object_fit(gpui::ObjectFit::Cover);
+        page = page.child(picture.size_full());
     }
     div()
         .absolute()

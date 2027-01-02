@@ -1,6 +1,7 @@
 pub mod account;
 pub mod provider;
 pub mod rules;
+pub mod services;
 use crate::{
     keymap::*,
     owner::{Owner, Result},
@@ -40,19 +41,19 @@ impl Settings {
                 | ThemeContrast | Tint | Font | FontSize | CodeFont | Sidebar | Width | Engine
                 | Map | Shortcuts | CustomSearch | Zoom | Position | External | Close
                 | CloseButton | SwitchOpen | Proxy | ProxyAddress | Protection | Sleep | After
-                | Memory | Exceptions | Blocked | Character | CharacterName => {
+                | Memory | Exceptions | Blocked | Character | CharacterName | Coders => {
                     if let Some(value) = self.values.get(&key) {
                         values.insert(key, value.clone());
                     }
                 }
-                SpeakAnswers | CurrencyRates | Suggestions | History | Updates | Outside
-                | Agents | Work | Screenshots | Notes | Tasks | Time | Track | Breaks | Pip
-                | KeepPasswords | PageWords => {
+                SpeakAnswers | CurrencyRates | ShortAnswers | Suggestions | History | Updates
+                | Outside | Agents | Work | Screenshots | Notes | Tasks | Time | Track | Breaks
+                | Pip | KeepPasswords | PageWords | SessionTools => {
                     values.insert(key, PreferenceValue::Switch(false));
                 }
                 OwnSetup | AgentRules | AnswerModel | Thinking | FirstStart | Startup
                 | StartupPages | Home | NewPage | Archive | Models | SidebarRows | Tools
-                | Retention | Minutes | Goal => {}
+                | Retention | Minutes | Goal | ClearOnQuit => {}
             }
         }
         Self {

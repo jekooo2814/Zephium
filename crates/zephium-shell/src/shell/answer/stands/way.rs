@@ -40,6 +40,11 @@ const ASKS: f32 = 170.;
 const PILE: f32 = 5.;
 /// Pages stand in no more places than this, one below the other.
 const PLACES: usize = 6;
+/// Between what lies deepest in a pile and the answer.
+pub(in crate::shell::answer) const CLEAR: f32 = ON - 2. * PILE;
+/// So much of the lines to an answer is seen where the pages have no room, and
+/// nothing of those.
+pub(in crate::shell::answer) const ENDS: f32 = 10.;
 /// Where nothing says what each page is for, they stand in so many.
 const LOOSE: usize = 3;
 /// Whoever is at work, and the ground it stands on.
@@ -101,6 +106,13 @@ impl Reads {
         }
         let id = hit.id();
         self.order.iter().position(|o| *o == id).unwrap_or(0) % LOOSE
+    }
+
+    /// All of it stands elsewhere now, the answer at its end too.
+    pub fn shift(&mut self, by: Point) {
+        if let Some((from, to, _)) = self.slots.get_mut(&key("answer")) {
+            (*from, *to) = (from.translated(by), to.translated(by));
+        }
     }
 
     pub fn note(&mut self, q: &QuestionCard) {
@@ -289,7 +301,12 @@ impl AnswerLayer {
             || 120f32.max((measures(most).0 + 110.) * most as f32),
             |size| size.y,
         );
-        Some(Rect::new(q.at.x, q.at.y, wide_of(most > 0), high))
+        // What stands beside it keeps clear of what it asks as well.
+        let wide = match most == 0 && self.waits_for_them() {
+            true => self.room_to_ask(),
+            false => wide_of(most > 0),
+        };
+        Some(Rect::new(q.at.x, q.at.y, wide, high))
     }
 
     /// What was asked, while nothing else is there yet.

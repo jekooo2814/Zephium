@@ -97,6 +97,9 @@ pub fn result_destination(raw: &str) -> Option<Url> {
     .then_some(url)
 }
 
+/// So many pages are on one page of an engine.
+const NEXT: u16 = 10;
+
 /// Budget for optional page details and artwork from submission, leaving
 /// room for the last layout pass before the four-second mark.
 pub const MAP_READ_BUDGET: Duration = Duration::from_millis(3650);
@@ -111,7 +114,13 @@ impl Request {
             [Kind::Image] => Kind::Image,
             [Kind::Video] => Kind::Video,
             [Kind::News] if engine == SearchEngine::Google => Kind::News,
-            _ => return address(&url).then_some(url),
+            _ => {
+                if self.after > 0 && engine == SearchEngine::Google {
+                    let after = self.after.to_string();
+                    url.query_pairs_mut().append_pair("start", &after);
+                }
+                return address(&url).then_some(url);
+            }
         };
         match engine {
             SearchEngine::Google if kind == Kind::News => {
@@ -169,6 +178,13 @@ struct Loaded {
     tiles: Vec<PageTile>,
     answers: Vec<answers::Answer>,
     pictures: Option<PagePictures>,
+}
+
+fn alone(words: &str, kind: Kind) -> Request {
+    let mut tab = Request::new(words, crate::Mode::Everything);
+    tab.system_languages();
+    tab.parts = vec![kind];
+    tab
 }
 
 /// A continuation is only offered to the window displaying the original map.
@@ -259,14 +275,32 @@ impl HiddenPage<'_> {
         found
     }
 
+    /// Pictures of something by its name alone, with no search before them.
+    pub async fn pictures(&self, name: &str) -> Result<Vec<crate::Piece>> {
+        Ok(self.load(&alone(name, Kind::Image), true).await?.pieces)
+    }
+
+    /// The same for what can be watched.
+    pub async fn films(&self, about: &str) -> Result<Vec<crate::Piece>> {
+        let page = Self {
+            reader: self.reader,
+            engine: self.engine,
+        };
+        let found = page.search(alone(about, Kind::Video), Access::Ordinary, |_| {});
+        let sheet = crate::Sheet::new(&found.await?);
+        Ok(sheet.clips.iter().map(crate::Piece::of_clip).collect())
+    }
+
     pub async fn media(&self, original: &Subject, kind: Kind) -> Result<Subject> {
         self.read_tab(original, kind).await?.extend(original)
     }
 
     /// All pictures or videos of what `original` was about.
     pub async fn spread(&self, original: &Subject, kind: Kind) -> Result<(crate::Spread, Subject)> {
-        if kind == Kind::News {
-            return self.stories(original).await;
+        match kind {
+            Kind::News => return self.stories(original).await,
+            Kind::Web => return self.rest(original).await,
+            _ => {}
         }
         let mut original = original.clone();
         let asked = original.request.clone();
@@ -302,6 +336,32 @@ impl HiddenPage<'_> {
             && original.request.parts.is_empty()
             && !original.hits().is_empty()
             && !original.folded()
+    }
+
+    /// The pages that come after those of `original`, together with them.
+    async fn rest(&self, original: &Subject) -> Result<(crate::Spread, Subject)> {
+        if self.engine != SearchEngine::Google || !self.goes_on(original) {
+            return Err(Error::Refused);
+        }
+        let mut next = original.request.clone();
+        next.after = NEXT;
+        let more = self.load(&next, true).await?;
+        let mut found = original.clone();
+        let had = found.hits().len();
+        collect(&mut found, more.layer, None)?;
+        if found.hits().len() == had {
+            return Err(Error::Unavailable);
+        }
+        let tiles = more.tiles.into_iter().map(std::sync::Arc::new);
+        found.tiles.extend(tiles);
+        let pages = crate::Sheet::new(&found).pages;
+        let pages = pages.iter().filter(|page| !page.is_story);
+        let all = crate::Spread {
+            kind: Kind::Web,
+            pieces: pages.map(crate::Piece::of_page).collect(),
+            subject: std::sync::Arc::new(found.clone()),
+        };
+        Ok((all, found))
     }
 
     /// All that happened of late with what `original` was about.

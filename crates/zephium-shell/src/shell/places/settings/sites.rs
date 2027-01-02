@@ -20,7 +20,7 @@ const KINDS: &[(Kind, &str, &str)] = &[
     (Kind::Camera, "Camera", "Ask"),
     (Kind::Microphone, "Microphone", "Ask"),
     (Kind::Geolocation, "Location", "Ask"),
-    (Kind::Downloads, "Downloads", "Ask"),
+    (Kind::Downloads, "Downloads", "When you start them"),
     (Kind::Popups, "Pop-up windows", "Not allowed"),
     (Kind::Notifications, "Notifications", "Ask"),
     #[cfg(windows)]
@@ -185,6 +185,14 @@ impl Shell {
                 note("no-such-site", "Not listed. Press Return to add it.".into())
             });
         }
+        // It says nothing is wrong, for nothing is: only not everything is known.
+        let partly = (self.everyday.view.as_ref()).is_some_and(|v| v.sites.value.grants_partly);
+        if partly && written.is_empty() {
+            rows.push(note(
+                "sites-later",
+                "Some sites are listed only once a page has been open.".into(),
+            ));
+        }
         let mut parts = vec![
             Part::new("", top),
             Part::new("Sites with custom settings", rows).close(),
@@ -290,6 +298,13 @@ impl Shell {
             let now = site.decided(*kind);
             let choices: &[(&'static str, Option<Decision>)] = if *kind == Kind::Popups {
                 &[("Not allowed", None), ("Allowed", Some(Decision::Allow))]
+            } else if *kind == Kind::Downloads {
+                // A file nobody asked for is always asked about, so there is
+                // nothing more to allow.
+                &[
+                    ("When you start them", None),
+                    ("Never", Some(Decision::Deny)),
+                ]
             } else {
                 &[
                     ("Ask", None),
@@ -297,7 +312,9 @@ impl Shell {
                     ("Not allowed", Some(Decision::Deny)),
                 ]
             };
+            let now = now.filter(|now| *kind != Kind::Downloads || *now == Decision::Deny);
             let word = match now {
+                Some(Decision::Deny) if *kind == Kind::Downloads => "Never",
                 Some(Decision::Allow) => "Allowed",
                 Some(Decision::Deny) => "Not allowed",
                 None => usual,
@@ -539,7 +556,7 @@ fn plain(
         .into_any_element()
 }
 
-fn note(id: &'static str, words: String) -> Row {
+pub(super) fn note(id: &'static str, words: String) -> Row {
     (String::new(), SettingRow::new(id, words).into_any_element())
 }
 

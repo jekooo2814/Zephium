@@ -27,6 +27,8 @@ pub(super) enum Back {
     Fill(String),
     /// Not all they asked for is in it, or done.
     Whole(String),
+    /// What it recommends lacks something nobody can do without.
+    Open(String),
     /// Nothing is left of what it wrote.
     Again(String),
 }
@@ -84,7 +86,13 @@ impl<H: Host + Checkpoints + 'static> Run<H> {
         self.state.chat.page = words.to_owned();
         self.unseen = false;
         self.stands |= !parts.is_empty();
-        self.put(parts).await
+        let opens = self.has_made() && self.says_what_is_open();
+        self.put(parts).await?;
+        if opens {
+            self.stand_card().await?;
+            self.events.push(Event::Made);
+        }
+        Ok(())
     }
 
     fn has_written(&self) -> bool {
@@ -109,7 +117,7 @@ impl<H: Host + Checkpoints + 'static> Run<H> {
         self.show_answer(answer, values, changed).await
     }
 
-    fn writes(&mut self) {
+    pub(super) fn writes(&mut self) {
         if !std::mem::replace(&mut self.written, true) {
             self.log(Activity::Writing);
         }
@@ -118,6 +126,10 @@ impl<H: Host + Checkpoints + 'static> Run<H> {
     /// Takes in what is being written. What is whole and holds stands at once,
     /// and the line that follows is read as it comes.
     pub(super) async fn stream(&mut self, text: &str) -> Result<()> {
+        // The one sentence over what stands there comes when it is whole.
+        if self.has_made() {
+            return Ok(());
+        }
         // Where an answer stands already, this one takes its place in one piece.
         let there = !self.stands && self.has_written();
         if self.held || there {
@@ -355,7 +367,7 @@ impl<H: Host + Checkpoints + 'static> Run<H> {
         let table = text.lines().any(|line| line.starts_with('|'));
         let parts = draft.answer.blocks().iter().map(|b| &b.part);
         let lost = table && self.empty == 0 && !has_table(parts);
-        if !lost && (self.has_answer() || !draft.answer.blocks().is_empty()) {
+        if !lost && (self.has_answer() || !draft.answer.is_empty()) {
             return None;
         }
         if !table {

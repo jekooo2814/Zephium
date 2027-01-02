@@ -352,6 +352,7 @@ impl Day {
             entry: m.entry.clone(),
             client: meter.clone(),
             page: None,
+            same_house: m.same_house,
         };
         let lead = LeadModel {
             page: self
@@ -370,6 +371,9 @@ impl Day {
         let service = product.runs(Arc::new(host));
         let last = self.last.borrow().clone();
         let request = Request {
+            spoken: false,
+            does: false,
+            picked: None,
             words: words.into(),
             typed: true,
             selected: last.iter().map(|(_, said)| said.clone()).collect(),

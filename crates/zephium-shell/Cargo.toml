@@ -25,7 +25,10 @@ check-app = [
     "gpui/test-support", "gpui_platform/test-support",
     "zephium-host/notice-check",
     "zephium-host/pages-check",
+    "life-check",
 ]
+# A made-up month of use, for the drawn scenes and the check.
+life-check = ["zephium-host/life-check"]
 
 [build-dependencies]
 sha2 = "=0.10.9"
@@ -60,7 +63,7 @@ async-channel = "2"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 indexmap = "2"
 anyhow = "1"
-image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = "0.6"

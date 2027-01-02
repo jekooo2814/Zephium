@@ -49,6 +49,7 @@ impl SearchLayer {
             State::Failed(Error::Offline) => "You’re offline. Connect and search again.",
             State::Failed(Error::Invalid) => "These words can’t be searched. Try fewer.",
             State::Failed(_) => "The search didn’t go through.",
+            State::Done if now.row.is_kept => "What it found then wasn’t kept.",
             State::Done => "Nothing found for these words. Try fewer, or other ones.",
         }
     }
@@ -98,7 +99,7 @@ impl SearchLayer {
         };
         // Beside a page only the name stays over the list.
         let about = sheet.about.clone().filter(|a| !a.is_empty());
-        let about = about.filter(|_| !sheet.thing || !self.is_beside());
+        let about = about.filter(|_| !sheet.thing || !self.has_wall());
         let words = sheet.words.clone();
         let apart = self.is_told(sheet) || self.told(scale).is_some();
         let words = words.filter(|_| sheet.thing && !apart);
@@ -313,7 +314,7 @@ impl SearchLayer {
     pub(super) fn told(&self, scale: Scale) -> Option<Told> {
         let sheet = self.sheet().filter(|sheet| sheet.thing)?;
         let pictured = self.laid.awaited || !self.laid.band.is_empty();
-        let under = self.is_beside() || pictured;
+        let under = self.has_wall() || pictured;
         let words = sheet
             .words
             .clone()
@@ -322,10 +323,7 @@ impl SearchLayer {
             words: words.into(),
             whose: None,
             grand: false,
-            wide: match self.is_beside() {
-                true => zephium_canvas::model::search::SLIM,
-                false => self.breadth.list,
-            },
+            wide: self.breadth.list,
             shelf: Shelf::default(),
             scale,
         })
@@ -338,7 +336,7 @@ impl SearchLayer {
     }
 
     fn is_told(&self, sheet: &Sheet) -> bool {
-        sheet.thing && sheet.tells && !self.is_beside()
+        sheet.thing && sheet.tells && !self.has_wall()
     }
 
     /// The same as the page that says it.
@@ -367,7 +365,7 @@ impl SearchLayer {
         let sheet = self.sheet()?;
         let facts = &sheet.facts;
         (!facts.is_empty()).then(|| Facts {
-            rows: self.is_beside() || self.is_told(sheet) || self.told(scale).is_some(),
+            rows: self.has_wall() || self.is_told(sheet) || self.told(scale).is_some(),
             facts: facts
                 .iter()
                 .map(|(name, value)| Fact {
@@ -406,11 +404,8 @@ impl SearchLayer {
             Below::Rest => (String::new(), Some(Sign::More)),
             Below::Deeper => ("Look deeper".to_owned(), Some(Sign::Search)),
             Below::Compare => {
-                let with = self.partner(self.card()).and_then(|with| {
-                    let mut rows = self.trail.iter();
-                    let row = rows.find(|row| row.cards.contains(&with.card))?;
-                    Some(format!("Compare with {}", row.name()))
-                });
+                let with = self.other.as_ref();
+                let with = with.map(|other| format!("Compare with {}", other.row.name()));
                 let words = with.unwrap_or_else(|| "Compare".to_owned());
                 (words, Some(Sign::Split))
             }
@@ -506,7 +501,7 @@ impl SearchLayer {
             keeps: led.iter().any(|page| page.picture.is_some()),
             slight: page.is_story,
             wide: 0.,
-            slim_from: self.is_beside().then_some(self.breadth.list),
+            slim_from: self.has_wall().then_some(self.breadth.list),
             shelf,
             scale,
         }
@@ -586,7 +581,8 @@ impl SearchLayer {
             | Beside::Clips
             | Beside::Voices
             | Beside::About
-            | Beside::Near => return None,
+            | Beside::Near
+            | Beside::Picks => return None,
         };
         Some(Short {
             words: words.into(),

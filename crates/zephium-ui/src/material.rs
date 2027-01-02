@@ -1017,6 +1017,11 @@ impl<T: ParentElement + Styled> Lit for T {
     }
 }
 
+/// The edge of a card while it is written in.
+pub fn written(look: &Look) -> Edge {
+    Edge::closed(look.focus.opacity(0.7), line::edge())
+}
+
 /// The closed edge of keyboard focus, just outside a shape, sharing the
 /// centres of its corners. The parent must be `relative` and must not clip.
 pub fn focus_ring(radius: Pixels, look: &Look) -> Div {

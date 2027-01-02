@@ -88,6 +88,8 @@ colours! {
     People {
         ink, graphite, blue, slate, heather, rose, brick, clay, amber, fern, teal,
     }
+    /// What a map is drawn in, so quiet that the things on it are seen first.
+    MapInks { land, water, green, built, road, main_road, rail, edge, }
     /// Places where people write, in the colours of their own marks.
     Posts { discord, facebook, instagram, linkedin, reddit, telegram, }
     /// The makers of models, in the colours of their own marks.
@@ -255,6 +257,7 @@ pub struct Look {
     pub mode: Mode,
     pub tone: Tones,
     pub ink: Ink,
+    pub launcher_ink: Ink,
     pub fill: Fills,
     pub edge: Edges,
     pub main: MainFill,
@@ -264,6 +267,7 @@ pub struct Look {
     /// What falls from the sky, and nothing else.
     pub water: Tint,
     pub code: CodeInks,
+    pub map: MapInks,
     /// The ring around what the keyboard is on.
     #[serde(deserialize_with = "colour")]
     pub focus: Hsla,
@@ -279,6 +283,8 @@ pub struct Look {
     pub acrylic_cover: f32,
     pub sidebar_cover: f32,
     pub launcher_cover: f32,
+    pub launcher_line: [f32; 3],
+    pub launcher_piece: [f32; 3],
     pub buttons: Buttons,
     pub sidebar_pieces: Pieces,
     pub chosen_row: Pieces,
@@ -335,6 +341,14 @@ impl Look {
     pub fn solid(mut self) -> Self {
         self.sidebar_cover = 1.;
         self.launcher_cover = 1.;
+        self
+    }
+
+    /// On the launcher, unless it is a sheet of its own.
+    pub fn over_anything(mut self) -> Self {
+        if self.launcher_cover < 1. {
+            self.ink = self.launcher_ink;
+        }
         self
     }
 
@@ -737,6 +751,9 @@ numbers! {
         ring_m: Pixels,
         row: Pixels,
         table_row: Pixels,
+        column_least: Pixels,
+        column_most: Pixels,
+        column_widest: Pixels,
         menu_row: Pixels,
         menu_tall: Pixels,
         menu_about: Pixels,
@@ -745,6 +762,7 @@ numbers! {
     named_room: Pixels,
         menu_choices: Pixels,
         menu_wide: Pixels,
+        menu_minds: Pixels,
         menu_max: Pixels,
         peek: Pixels,
         notices: Pixels,
@@ -794,7 +812,10 @@ numbers! {
         place: Pixels,
         ask: Pixels,
         face: Pixels,
+        capsule_face: Pixels,
+        voice: Pixels,
         field_open: Pixels,
+        field_rest: Pixels,
         field_bar: Pixels,
         field_narrow: Pixels,
         field_least: Pixels,
@@ -807,6 +828,8 @@ numbers! {
         launcher_line: Pixels,
         launcher_gap: Pixels,
         launcher_piece: Pixels,
+        launcher_list: Pixels,
+        launcher_dock: Pixels,
         launcher_air: (Pixels, Pixels, Pixels),
         launcher_in: Pixels,
         launcher_edge: Pixels,
@@ -814,15 +837,12 @@ numbers! {
         launcher_face: (Pixels, Pixels),
         launcher_row: Pixels,
         launcher_lead: Pixels,
-        launcher_mark: Pixels,
-        launcher_app: Pixels,
-        launcher_place: (Pixels, Pixels),
         launcher_day: (Pixels, Pixels),
         launcher_key: Pixels,
-        thinking: Pixels,
         grid: Pixels,
         drag: Pixels,
         kept: Pixels,
+        in_hand: Pixels,
         creature: Pixels,
     }
     line: Lines {
@@ -856,6 +876,7 @@ numbers! {
         peek: Duration,
         near: Duration,
         near_page: Duration,
+        points: Duration,
         near_edge: Duration,
         near_along: Duration,
         card_stays: Duration,

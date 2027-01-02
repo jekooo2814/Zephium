@@ -145,6 +145,7 @@ impl AnswerLayer {
                 .px_0()
                 .py_0()
                 .text_size(s.step(step).size)
+                .line_height(s.step(step).line)
                 .aria_label(says)
                 .into_any_element(),
             None => look::words(says, step, 1, look.ink.tertiary, s).into_any_element(),
@@ -198,7 +199,7 @@ impl AnswerLayer {
         let (state, _) = self.reply.get_or_insert_with(|| {
             let state = cx.new(|cx| {
                 InputState::new(window, cx)
-                    .placeholder(OWN_WORDS)
+                    .placeholder(zephium_ui::parts::inline::hint(OWN_WORDS))
                     .default_value(from.unwrap_or_default())
             });
             let sub = cx.subscribe_in(&state, window, move |this, state, e, _, cx| {

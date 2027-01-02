@@ -41,6 +41,7 @@ pub(crate) struct Hands {
     history: HistoryLine,
     bookmarks: (Line<BookmarkAsk>, Feed<crate::bookmarks::BookmarkList>),
     downloads: Feed<crate::downloads::Downloads>,
+    looks: Line<crate::looks::LookAsk>,
     runs: std::sync::Weak<Book>,
     /// What was done lately and can be taken back, the last at the end, and
     /// how many receipts say so.
@@ -52,11 +53,12 @@ impl Hands {
         Self {
             desk: Desk::default(),
             profile: profile.id(),
-            product: profile.product().clone(),
+            product: profile.product().by(zephium_core::product::Author::Chat),
             store: profile.store.clone(),
             history: profile.history.line(),
             bookmarks: (profile.bookmarks.line(), profile.bookmarks.feed()),
             downloads: profile.downloads.feed(),
+            looks: profile.looks.line(),
             runs: Arc::downgrade(&profile.runs),
             done: Mutex::default(),
         }

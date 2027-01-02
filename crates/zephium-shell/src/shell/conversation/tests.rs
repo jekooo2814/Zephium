@@ -281,6 +281,7 @@ fn a_short_answer_keeps_the_mark_of_its_page() -> anyhow::Result<()> {
         next: None,
         said: None,
         stands: None,
+        made: None,
         road: None,
     };
     assert_eq!(view.own_words(1), Some("resolution: 33 MP"));
@@ -355,7 +356,8 @@ fn the_chat_leaves_the_canvas_as_it_was() -> anyhow::Result<()> {
             assert_eq!(at_hand(s), (false, Some(drawn)));
 
             // Their answer goes to it, and not to what stands on the canvas.
-            s.reply_to(said, "The sea".into(), w, cx);
+            let answer = s.reply_now(said, "The sea".into());
+            s.reply_to(said, answer, w, cx);
             assert_eq!(at_hand(s), (true, Some(said)));
             assert!(s.connected.agent.start.is_some());
         })
@@ -536,7 +538,7 @@ fn the_day_stays_while_one_talks() -> anyhow::Result<()> {
             |s| s.store.state.runs.entries.contains_key(&run.run),
         )?;
         b.update(|s, _, cx| {
-            assert!(s.shows_day() && s.only_day(cx), "it is no empty day");
+            assert!(s.only_day(cx), "it is no empty day");
             let state = Arc::make_mut(&mut s.store.state);
             let runs = Arc::make_mut(&mut state.runs);
             let row = runs.entries.get_mut(&run.run).map(Arc::make_mut);
@@ -561,7 +563,7 @@ fn the_day_stays_while_one_talks() -> anyhow::Result<()> {
             };
             Arc::make_mut(&mut canvas.run_cards).insert(id, card.clone());
             canvas.cards = vec![Arc::new(card)].into();
-            assert!(s.shows_day() && s.only_day(cx), "the talk took it");
+            assert!(s.only_day(cx), "the talk took it");
         })
     })
 }

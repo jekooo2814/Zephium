@@ -99,6 +99,12 @@ fn main() -> Result<()> {
         !checking || cfg!(all(debug_assertions, feature = "check-app")),
         "check build required"
     );
+    if checking || flags().any(|a| a == "--measure") {
+        // Nothing a check does can start a coding agent of the person's own.
+        let stand_ins = std::env::var_os("ZEPHIUM_CHECK_AGENTS").unwrap_or_default();
+        let stand_ins = std::env::split_paths(&stand_ins).collect();
+        zephium_host::cards::outside::protocol::only_in(stand_ins);
+    }
     let probe = std::env::args_os()
         .nth(1)
         .is_some_and(|a| a == "--temporary")
@@ -133,7 +139,7 @@ fn main() -> Result<()> {
         return Ok(());
     }
     let measuring = cfg!(feature = "measure") && flags().any(|a| a == "--measure");
-    let unseen = windows::walking();
+    let unseen = windows::unseen();
     let background = measuring && flags().any(|a| a == "--measure-background");
     let temporary = checking
         || measuring
@@ -231,6 +237,13 @@ fn main() -> Result<()> {
         }
         #[cfg(feature = "measure")]
         println!("MEASURE directory");
+        // A made-up life goes only into a profile that is thrown away.
+        #[cfg(all(debug_assertions, feature = "check-app"))]
+        let life = zephium_host::life::asked().filter(|_| temporary);
+        #[cfg(all(debug_assertions, feature = "check-app"))]
+        if let Some(size) = life {
+            zephium_host::life::furnish(size, &dir).await?;
+        }
         let mut profile = Profile::prepare_for_shell(dir, layout).await?;
         // The first download list is requested while mounting the shell.
         // Name the isolated fixture before that read, including on restart.
@@ -365,7 +378,7 @@ fn main() -> Result<()> {
                 eprintln!("Cannot open the window");
                 std::process::exit(1)
             };
-            #[cfg(feature = "measure")]
+            #[cfg(any(feature = "measure", all(debug_assertions, feature = "check-app")))]
             if unseen {
                 zephium_shell::launcher::Panel::lay_unseen(handle.into(), cx);
             }
