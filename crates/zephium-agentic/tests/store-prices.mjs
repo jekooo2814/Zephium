@@ -57,3 +57,5 @@ assert.equal(readPrice(span("a-price", span("a-offscreen", "$19.99"))), null);
 assert.equal(readPrice(price(null, "19", ".99")), "$19.99");
 assert.equal(readPrice(price(null, "19", ",99")), "$19,99");
 assert.equal(readPrice(price(null, "19", "")), "$19");
+assert.equal(readPrice(span("a-price", "$19", span("a-price-fraction", " "), span("", "42"))), null);
+assert.equal(readPrice(span("a-price", "$19", span("a-price-fraction", span("", "42")))), "$19.42");

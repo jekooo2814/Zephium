@@ -1177,7 +1177,7 @@
 
   function shownMoneyText(element) {
     const pending = [element];
-    let text = "", full = null, fractionAt = -1, count = 0;
+    let text = "", full = null, point = -1, floor = Infinity, count = 0;
     while (pending.length) {
       if (++count > 24) return null;
       const node = pending.pop();
@@ -1186,10 +1186,12 @@
         if (typeof raw !== "string" || raw.length > 64) return null;
         if (!raw.trim()) continue;
         if (/\d$/u.test(text) && /^\d/u.test(raw)) {
-          if (fractionAt !== text.length) return null;
+          if (pending.length < floor) return null;
+          point = text.length;
           text += ".";
         }
         if (text.length + raw.length > 64) return null;
+        floor = Infinity;
         text += raw;
         continue;
       }
@@ -1212,7 +1214,7 @@
         continue;
       }
       if (!styleIsVisible(node) || length + pending.length > 24) return null;
-      if (length && classes.includes("a-price-fraction")) fractionAt = text.length;
+      if (classes.includes("a-price-fraction")) floor = pending.length;
       for (let i = length - 1; i >= 0; i--) pending.push(listItem(children, i));
     }
     if (!moneyAmount(text)) return null;
@@ -1221,7 +1223,7 @@
     // Match the visible amount.
     if (full !== null) {
       const shown = text.trim();
-      const localized = text[fractionAt] !== "." ? shown : (text.slice(0, fractionAt) + "," + text.slice(fractionAt + 1)).trim();
+      const localized = point < 0 ? shown : (text.slice(0, point) + "," + text.slice(point + 1)).trim();
       if (full.trim() === shown || full.trim() === localized) text = full;
     }
     return earlierPrice(element) ? "Earlier price: " + text : text;
