@@ -1308,10 +1308,10 @@ const playerText = () => JSON.stringify({
 
 // zephium-refuse-cookies: presses the refusal, tries again while the page does not listen, keeps the question out of sight meanwhile and shows one that stays.
 {
-  const asking = ({ listensAfter = 0, sends = false } = {}) => {
+  const asking = ({ listensAfter = 0, sends = false, loaded = false, present = false } = {}) => {
     const timers = new Map();
     let now = 0, ids = 0, look, presses = 0;
-    const state = { shown: false, there: false };
+    const state = { shown: present, there: present };
     const question = { checkVisibility: () => state.shown };
     const button = {
       form: sends ? { hasAttribute: () => true } : null,
@@ -1324,6 +1324,7 @@ const playerText = () => JSON.stringify({
       },
     };
     const document = {
+      readyState: loaded ? 'complete' : 'loading',
       adoptedStyleSheets: ['the page\'s own'],
       querySelector: (selector) => (state.there ? (selector === 'q' ? question : button) : null),
     };
@@ -1385,6 +1386,16 @@ const playerText = () => JSON.stringify({
   form.wait(20000);
   assert.equal(form.presses(), 2);
   assert.ok(!form.hides());
+
+  const existing = asking({ loaded: true, present: true });
+  assert.equal(existing.presses(), 1);
+  assert.ok(!existing.hides());
+
+  const late = asking({ loaded: true });
+  late.wait(3100);
+  assert.ok(!late.hides(), 'a missed load event cannot hide future prompts indefinitely');
+  late.comes();
+  assert.equal(late.presses(), 0);
 
   const quiet = asking();
   quiet.loads();

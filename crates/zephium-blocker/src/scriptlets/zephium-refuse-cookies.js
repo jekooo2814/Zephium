@@ -33,5 +33,7 @@ function zephiumRefuseCookies(question, refusal) {
     const observer = new MutationObserver(look);
     document.adoptedStyleSheets = [...document.adoptedStyleSheets, unseen];
     observer.observe(document, { childList: true, subtree: true, attributes: true, attributeFilter: ['style', 'class', 'hidden'] });
-    self.addEventListener('load', loaded, { once: true });
+    if (document.readyState === 'complete') loaded();
+    else self.addEventListener('load', loaded, { once: true });
+    look();
 }
